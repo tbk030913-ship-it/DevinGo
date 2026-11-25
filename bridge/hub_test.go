@@ -1623,19 +1623,176 @@ func TestSessionLoadResyncsSubscribers(t *testing.T) {
 		}
 	}
 
-	// The marker is journaled: a fresh attach replays it.
+	// The marker is journaled: a fresh attach replays it. (Counting
+	// frames off lastSeq no longer works — the re-load reset the journal
+	// into a new epoch (T2.4), so replayed seqs start above 1 and the
+	// backlog is shorter than the high-water mark.)
 	c := dialClient(t, srv)
 	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
-	res := mustAttachResult(t, c, 1)
-	lastSeq, _ := res["lastSeq"].(float64)
+	mustAttachResult(t, c, 1)
 	found := false
-	for i := 0; i < int(lastSeq); i++ {
-		if m := c.next(t, 10*time.Second); m["method"] == "_devingo/session_resync" {
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !found {
+		m, ok := c.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/session_resync" {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatal("session_resync absent from journal replay")
+	}
+}
+
+// T2.4: re-loading an already-journaled session must not append the
+// replayed history a second time. The journal resets into a new epoch at
+// load start (seqs keep climbing), the resync carries epoch + reset:true,
+// and a full re-read with afterSeq=0 stays servable even though the ring
+// no longer reaches back to seq 1.
+func TestLoadResetJournalEpoch(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	att := mustAttachResult(t, b, 1)
+	cursor := uint64(att["lastSeq"].(float64))
+	b.drain(300 * time.Millisecond) // consume the replay backlog
+
+	bridgeHub.mu.Lock()
+	before := len(bridgeHub.sessions[sid].journal)
+	epochBefore := bridgeHub.sessions[sid].epoch
+	bridgeHub.mu.Unlock()
+	if before == 0 {
+		t.Fatal("test setup: journal empty before the re-load")
+	}
+
+	// A re-loads the hosted session: devin replays replay-1/replay-2.
+	a.request(t, 10, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	a.awaitID(t, 10, 20*time.Second)
+
+	// The subscriber's resync marks the epoch reset.
+	resync := b.awaitMethod(t, "_devingo/session_resync", 20*time.Second)
+	params, _ := resync["params"].(rpcMsg)
+	if params["reset"] != true {
+		t.Fatalf("resync params = %v, want reset:true", params)
+	}
+	if params["epoch"] == nil {
+		t.Fatalf("resync params missing epoch: %v", params)
+	}
+
+	// The journal restarted instead of doubling: nothing of the original
+	// history (chunk-1) survives in it, the replay appears exactly once,
+	// and seqs did not restart at 1.
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	var chunks, replays int
+	var minSeq uint64
+	for i, e := range s.journal {
+		if i == 0 {
+			minSeq = e.seq
+		}
+		if strings.Contains(string(e.frame), "chunk-1") {
+			chunks++
+		}
+		if strings.Contains(string(e.frame), "replay-1") {
+			replays++
+		}
+	}
+	after := len(s.journal)
+	epoch := s.epoch
+	epochStart := s.epochStart
+	bridgeHub.mu.Unlock()
+	if chunks != 0 {
+		t.Fatalf("pre-reset history still in journal (%d chunk-1 frames) — reset did not happen", chunks)
+	}
+	if replays != 1 {
+		t.Fatalf("reloaded history journaled %d times, want exactly 1", replays)
+	}
+	if after >= before+4 {
+		t.Fatalf("journal grew to %d entries (was %d) — looks appended, not reset", after, before)
+	}
+	if epoch != epochBefore+1 {
+		t.Fatalf("epoch = %d, want %d", epoch, epochBefore+1)
+	}
+	if minSeq != epochStart || minSeq <= cursor {
+		t.Fatalf("new epoch starts at seq %d (epochStart %d), want continuity above old cursor %d",
+			minSeq, epochStart, cursor)
+	}
+
+	// A reset-aware client re-reads from afterSeq=0: servable even though
+	// the ring no longer reaches back to seq 1, and the replay delivers
+	// the fresh epoch's history.
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res := mustAttachResult(t, b, 2)
+	if res["needLoad"] == true {
+		t.Fatalf("afterSeq=0 on a reset journal: needLoad=true — full reload impossible (%v)", res)
+	}
+	seenReplay := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !seenReplay {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "session/update" && strings.Contains(fmt.Sprint(m["params"]), "replay-1") {
+			seenReplay = true
+		}
+	}
+	if !seenReplay {
+		t.Fatal("full re-read did not replay the new epoch's history")
+	}
+
+	// An old client re-attaching with its pre-reset cursor is still
+	// serviceable (duplicates, but no worse than before the fix).
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": cursor})
+	res = mustAttachResult(t, b, 3)
+	if res["needLoad"] == true {
+		t.Fatalf("pre-reset cursor %d unservable after reset: needLoad=true (%v)", cursor, res)
+	}
+
+	// A FIRST load (journal empty at load start) must not claim a reset.
+	c := dialClient(t, srv)
+	c.request(t, 1, "initialize", rpcMsg{"protocolVersion": 1, "clientCapabilities": rpcMsg{}})
+	c.awaitID(t, 1, 20*time.Second)
+	// Load a session the hub has never seen: lazily created, empty journal.
+	c.request(t, 2, "session/load", rpcMsg{"sessionId": "FRESH-LOAD", "cwd": "C:/proj"})
+	c.awaitID(t, 2, 20*time.Second)
+	d := dialClient(t, srv)
+	d.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": "FRESH-LOAD", "afterSeq": 0})
+	mustAttachResult(t, d, 1)
+	// The resync marker for the first load is in the journal replay.
+	foundResync := false
+	seenReset := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, ok := d.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/session_resync" {
+			foundResync = true
+			p, _ := m["params"].(rpcMsg)
+			if p["reset"] == true {
+				seenReset = true
+			}
+		}
+	}
+	if !foundResync {
+		t.Fatal("first load's resync missing from the journal replay")
+	}
+	if seenReset {
+		t.Fatal("first load of an empty journal claimed reset:true")
 	}
 }
 

@@ -146,6 +146,19 @@ type Session struct {
 	journal      []journalEntry  // ring: oldest at index 0
 	jBytes       int
 	nextSeq      uint64 // 1-based; entry seq == nextSeq-1 after append
+	// Journal epoch (T2.4): a session/load re-hosting an already-journaled
+	// session replays the SAME history — appending it would double every
+	// transcript. The journal is cleared at load start instead and the
+	// replay becomes the new canonical history. Seqs keep climbing across
+	// epochs (never restart at 1) so pre-reset cursors stay below every
+	// new entry: an old client's incremental re-attach replays the full
+	// fresh epoch — duplicates, but no worse than the pre-fix behavior —
+	// while a reset-aware client re-reads from afterSeq=0. epochStart is
+	// the first seq of the current epoch; a cursor older than that is
+	// servable exactly while the ring still reaches back to it.
+	epoch      uint64
+	epochStart uint64
+	loadReset  bool // a reset happened for the in-flight load(s); consumed by the next resync
 	pending      map[int64]*agentReq
 	lastInfo     json.RawMessage // last session/new|load result (configOptions etc.), kept current by syncConfigLocked
 	lastPrompter *Client         // preferred target for non-permission agent requests
@@ -863,6 +876,19 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 			}
 		case "session/load":
 			s.loaders[c]++
+			if len(s.journal) > 0 {
+				// Re-load of an already-journaled session: devin's replay
+				// IS the same history — appending it would double every
+				// transcript. Clear the journal so the replay becomes the
+				// new canonical epoch (T2.4); seqs keep climbing so old
+				// cursors stay serviceable, and the resync at load end
+				// carries reset:true for epoch-aware clients.
+				s.journal = nil
+				s.jBytes = 0
+				s.epoch++
+				s.epochStart = s.nextSeq
+				s.loadReset = true
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -1134,8 +1160,17 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			// and failure alike; journaled so a kicked/reconnecting
 			// subscriber sees the same hint. The loader itself is excluded
 			// — it already holds the full replay.
-			h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync",
-				map[string]any{"sessionId": s.id}), cr.client)
+			// reset:true (T2.4) marks a load that restarted the journal
+			// epoch — incremental cursors would duplicate the transcript;
+			// epoch-aware clients re-read from afterSeq=0 instead. Only a
+			// SUCCESSFUL load claims the reset: a failed one leaves
+			// pre-reset transcripts the best available copy.
+			params := map[string]any{"sessionId": s.id, "epoch": s.epoch}
+			if s.loadReset && !failed {
+				params["reset"] = true
+			}
+			s.loadReset = false
+			h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync", params), cr.client)
 		}
 	case "session/delete":
 		if !failed {
@@ -1717,15 +1752,25 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		return
 	}
 	// The client's cursor is unservable two ways: the journal no longer
-	// reaches back that far (afterSeq==0 counts too once the ring has been
-	// cut — only a still-intact journal, earliestSeq == 1, may replay-all),
-	// or the cursor sits PAST the high-water mark. afterSeq >= nextSeq is
-	// unreachable within one epoch — every seq the client saw was journaled
-	// here — so it can only reference a dead journal: the session was
-	// evicted and lazily re-created (nextSeq restarted at 1), or the whole
-	// bridge restarted. Replaying nothing would diverge silently AND pin
-	// the client's live floor above the new epoch's seqs.
-	if s.earliestSeq() > afterSeq+1 || afterSeq >= s.nextSeq {
+	// reaches back that far, or the cursor sits PAST the high-water mark.
+	// afterSeq >= nextSeq is unreachable within one epoch — every seq the
+	// client saw was journaled here — so it can only reference a dead
+	// journal: the session was evicted and lazily re-created (nextSeq
+	// restarted at 1), or the whole bridge restarted. Replaying nothing
+	// would diverge silently AND pin the client's live floor above the
+	// new epoch's seqs.
+	// The reach-back floor is max(afterSeq+1, epochStart): a cursor from
+	// before the current epoch (T2.4 load reset) only needs the journal
+	// intact back to the epoch's first entry — the fresh epoch supersedes
+	// the client's whole pre-reset history, so serving it replays exactly
+	// the new canonical transcript (afterSeq=0 included). Within the
+	// epoch the floor degenerates to the cursor itself, the plain
+	// truncation check.
+	floor := afterSeq + 1
+	if s.epochStart > floor {
+		floor = s.epochStart
+	}
+	if s.earliestSeq() > floor || afterSeq >= s.nextSeq {
 		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
 			"running": s.running > 0,
@@ -1835,13 +1880,15 @@ func (h *Hub) getSessionLocked(sid, procKey string) *Session {
 		h.evictOldestIdleLocked()
 	}
 	s := &Session{
-		id:        sid,
-		procKey:   procKey,
-		subs:      map[*Client]bool{},
-		loaders:   map[*Client]int{},
-		pending:   map[int64]*agentReq{},
-		nextSeq:   1,
-		idleSince: time.Now(),
+		id:         sid,
+		procKey:    procKey,
+		subs:       map[*Client]bool{},
+		loaders:    map[*Client]int{},
+		pending:    map[int64]*agentReq{},
+		nextSeq:    1,
+		epoch:      1,
+		epochStart: 1,
+		idleSince:  time.Now(),
 	}
 	h.sessions[sid] = s
 	return s
