@@ -3,6 +3,9 @@ package com.devingo.app
 import com.devingo.app.acp.AcpEvent
 import com.devingo.app.acp.AttachResult
 import com.devingo.app.acp.InboundEvent
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -11,23 +14,51 @@ import org.junit.Test
 class Replay_BTest {
 
     @Test
-    fun `deferred attach-window frames survive from replay base and dedupe by seq`() =
+    fun `drain drops pre-boundary twins for incremental attach and keeps post-boundary stream`() =
         sessionStoreHarnessTest {
             store.noteSeq(5)
-            store.beginReplay()
+            val token = store.beginReplay()
             fun ev(seq: Long) = InboundEvent(store.sessionId, seq, AcpEvent.AgentChunk("x$seq"))
 
-            // seq 5 is already consumed history; 6/7 reached the client in
-            // the attach window and must not be dropped merely because the
-            // attach result's high-water mark already covers them.
-            store.deferIfReplaying(ev(5))
-            store.deferIfReplaying(ev(6))
+            // P1-1: frames that reached the socket BEFORE the attach response
+            // are covered by the backlog the bridge enqueued atomically with
+            // that response — for every attach shape, not just replacements.
+            // Re-routing them here would consume them ahead of earlier
+            // backlog frames and could commit the staged copy early.
             store.deferIfReplaying(ev(6))
             store.deferIfReplaying(ev(7))
-            store.markAttached(AttachResult(sessionId = store.sessionId, running = false, lastSeq = 7))
+            store.noteAttachResponseBoundary(token)
+            // Post-boundary frames ARE the backlog/live stream itself: they
+            // keep their single copy, in wire order.
+            store.deferIfReplaying(ev(8))
+            store.deferIfReplaying(ev(9))
+            store.markAttached(AttachResult(sessionId = store.sessionId, running = false, lastSeq = 9))
             store.endReplay()
 
-            assertEquals(listOf(6L, 7L), store.drainDeferred().map { it.seq })
+            assertEquals(listOf(8L, 9L), store.drainDeferred().map { it.seq })
+        }
+
+    @Test
+    fun `drain keeps frames below replay base dropped and is empty after failed attach`() =
+        sessionStoreHarnessTest {
+            store.noteSeq(5)
+            val token = store.beginReplay()
+            fun ev(seq: Long) = InboundEvent(store.sessionId, seq, AcpEvent.AgentChunk("x$seq"))
+
+            // Already-consumed history never re-surfaces, boundary or not.
+            store.deferIfReplaying(ev(5))
+            store.noteAttachResponseBoundary(token)
+            store.deferIfReplaying(ev(6))
+            store.markAttached(AttachResult(sessionId = store.sessionId, running = false, lastSeq = 6))
+            store.endReplay()
+            assertEquals(listOf(6L), store.drainDeferred().map { it.seq })
+
+            // A failed attach drops the window outright: the retry's backlog
+            // re-covers everything from the journal.
+            store.beginReplay()
+            store.deferIfReplaying(ev(6))
+            store.endReplay()
+            assertTrue(store.drainDeferred().isEmpty())
         }
 
     @Test
@@ -85,7 +116,7 @@ class Replay_BTest {
 
             store.noteSeq(5)
             store.onEvent(AcpEvent.AgentChunk("partial"), 5)
-            advanceTimeBy(20_000)
+            advanceTimeBy(45_000)
             advanceUntilIdle()
 
             assertEquals(1, aborts)
@@ -131,10 +162,9 @@ class Replay_BTest {
         }
 
     @Test
-    fun `live copy drained before backlog copy reaches transcript exactly once`() =
+    fun `pre-boundary live copy dropped at drain and backlog twin delivers exactly once`() =
         sessionStoreHarnessTest {
-            fun route(ev: InboundEvent, fromDrain: Boolean = false) {
-                if (!fromDrain && store.consumeBacklogEcho(ev)) return
+            fun route(ev: InboundEvent) {
                 if (store.deferIfReplaying(ev)) return
                 if (ev.seq > 0) store.noteSeq(ev.seq)
                 store.onEvent(ev.event, ev.seq)
@@ -144,13 +174,16 @@ class Replay_BTest {
             )
 
             store.noteSeq(5)
-            store.beginReplay()
+            val token = store.beginReplay()
             route(chunk(6)) // live copy: deferred while attach is in flight
+            store.noteAttachResponseBoundary(token)
             store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 6))
             store.endReplay()
-            store.drainDeferred().forEach { route(it, fromDrain = true) }
+            // The deferred live copy is a pre-boundary twin: the drain drops
+            // it because the atomically-enqueued backlog re-delivers it.
+            assertTrue(store.drainDeferred().isEmpty())
 
-            route(chunk(6)) // backlog twin arrives only after the drain
+            route(chunk(6)) // the backlog twin is the copy that lands
             advanceTimeBy(121)
             advanceUntilIdle()
 
@@ -158,6 +191,71 @@ class Replay_BTest {
                 listOf("x6"),
                 store.messages.value.filter { it.kind == Kind.Agent }.map { it.text },
             )
+        }
+
+    @Test
+    fun `beginLoad drops deferred frames aliasing the whole-history replay`() =
+        sessionStoreHarnessTest {
+            fun chunk(seq: Long) = InboundEvent(
+                store.sessionId, seq, AcpEvent.AgentChunk("x$seq"),
+            )
+
+            store.noteSeq(5)
+            val token = store.beginReplay()
+            store.deferIfReplaying(chunk(6))
+            store.noteAttachResponseBoundary(token)
+            store.deferIfReplaying(chunk(7))
+
+            // P1-5: a needLoad fallback switches to devin's whole-history
+            // replay, which re-covers every journaled frame of the window —
+            // and the successful load resets the epoch underneath their
+            // seqs. Draining the old-epoch copies into the fresh replay
+            // would alias/duplicate them.
+            store.beginLoad()
+            store.endReplay()
+            assertTrue(store.drainDeferred().isEmpty())
+        }
+
+    @Test
+    fun `agent request does not commit staged replay ahead of ordered accounting`() =
+        sessionStoreHarnessTest {
+            store.noteSeq(4)
+            store.append(Kind.User, "old")
+            store.beginReplay(0, replaceTranscript = true)
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 6,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+
+            // A journaled agent->client request whose seq is the backlog's
+            // high-water. Its ordered JournalSeq marker has NOT been routed
+            // yet — the request handler must not jump coverage ahead of the
+            // ordered demux and commit the partial stage.
+            val req = com.devingo.app.acp.IncomingRequest(
+                JsonPrimitive(42),
+                "unsupported/method",
+                buildJsonObject { put("sessionId", store.sessionId) },
+                store.sessionId,
+                seq = 6,
+            )
+            // No time advance: the harness dispatcher is unconfined, so a
+            // misplaced coverage hop would commit synchronously right here.
+            store.handleAgentRequest(req)
+
+            assertTrue(store.resetReplayPending)
+            assertEquals(
+                listOf("old"),
+                store.messages.value.filter { it.kind == Kind.User }.map { it.text },
+            )
+
+            // The ordered accounting of the same seq is what closes coverage.
+            store.noteSeq(6)
+            assertFalse(store.resetReplayPending)
         }
 
     @Test
@@ -179,7 +277,6 @@ class Replay_BTest {
     fun `reset attach replay replaces existing transcript instead of appending`() =
         sessionStoreHarnessTest {
             fun route(ev: InboundEvent) {
-                if (store.consumeBacklogEcho(ev)) return
                 if (store.deferIfReplaying(ev)) return
                 if (ev.seq > 0) store.noteSeq(ev.seq)
                 store.onEvent(ev.event, ev.seq)
@@ -218,7 +315,6 @@ class Replay_BTest {
             // edge: the resync marker gets its recovery before the generic
             // live-gap drop, and the pre-gap cursor is left untouched.
             fun route(ev: InboundEvent) {
-                if (store.consumeBacklogEcho(ev)) return
                 if (store.deferIfReplaying(ev)) return
                 val resync = ev.event as? AcpEvent.SessionResync
                 if (resync != null && ev.seq > 0 && store.liveGap(ev.seq)) {
@@ -251,7 +347,6 @@ class Replay_BTest {
     fun `pending reset survives failed re-read and clears when replacement commits`() =
         sessionStoreHarnessTest {
             fun route(ev: InboundEvent) {
-                if (store.consumeBacklogEcho(ev)) return
                 if (store.deferIfReplaying(ev)) return
                 if (ev.seq > 0) store.noteSeq(ev.seq)
                 store.onEvent(ev.event, ev.seq)
@@ -290,8 +385,7 @@ class Replay_BTest {
     @Test
     fun `reset attach result converts incremental replay stage to replacement`() =
         sessionStoreHarnessTest {
-            fun route(ev: InboundEvent, fromDrain: Boolean = false) {
-                if (!fromDrain && store.consumeBacklogEcho(ev)) return
+            fun route(ev: InboundEvent) {
                 if (store.deferIfReplaying(ev)) return
                 if (ev.seq > 0) store.noteSeq(ev.seq)
                 store.onEvent(ev.event, ev.seq)
@@ -316,7 +410,7 @@ class Replay_BTest {
 
             assertTrue(store.resetReplayPending)
             assertTrue(store.stagedIsReplacement)
-            store.drainDeferred().forEach { route(it, fromDrain = true) }
+            store.drainDeferred().forEach { route(it) }
             route(InboundEvent(store.sessionId, 6, AcpEvent.UserChunk("fresh user")))
             route(InboundEvent(store.sessionId, 7, AcpEvent.AgentChunk("fresh agent")))
             advanceTimeBy(121)
@@ -328,6 +422,89 @@ class Replay_BTest {
             assertFalse(texts.any { it == "old user" || it == "old agent" })
             assertEquals(1, texts.count { it == "fresh user" })
             assertEquals(1, texts.count { it == "fresh agent" })
+        }
+
+    @Test
+    fun `watchdog re-arms while backlog progresses and aborts only when stalled`() =
+        sessionStoreHarnessTest {
+            var aborts = 0
+            store.onReplayAborted = { aborts++ }
+            store.noteSeq(4)
+            store.append(Kind.User, "old")
+            store.beginReplay(0, replaceTranscript = true)
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 8,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+
+            // A slow but progressing backlog: frames every 15s must re-arm the
+            // watchdog — a fixed 20s timeout would abort a healthy large replay.
+            advanceTimeBy(15_000)
+            store.noteSeq(5)
+            advanceTimeBy(15_000)
+            store.noteSeq(6)
+            assertEquals(0, aborts) // 30s in — past any fixed timeout
+            advanceTimeBy(15_000)
+            store.noteSeq(7)
+            assertEquals(0, aborts)
+
+            // Once the stream stalls for a full window the abort still fires.
+            advanceTimeBy(45_000)
+            advanceUntilIdle()
+            assertEquals(1, aborts)
+            assertTrue(store.resetReplayPending)
+        }
+
+    @Test
+    fun `late tail frames after abort neither consume nor advance cursor`() =
+        sessionStoreHarnessTest {
+            // Mirrors the ordering of ConnectionManager.route for this edge.
+            fun route(ev: InboundEvent) {
+                if (store.deferIfReplaying(ev)) return
+                if (store.dropStaleJournaled(ev.seq)) return
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                store.onEvent(ev.event, ev.seq)
+            }
+
+            var aborts = 0
+            store.onReplayAborted = { aborts++ }
+            store.noteSeq(4)
+            store.append(Kind.User, "old")
+            store.beginReplay(0, replaceTranscript = true)
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 6,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+            advanceTimeBy(45_000)
+            advanceUntilIdle()
+            assertEquals(1, aborts)
+            assertEquals(4L, store.lastSeq) // cursor rewound to the pre-attach value
+
+            // Frames still draining off the dead generation must not consume
+            // into the transcript nor re-advance the rewound cursor: the
+            // re-attach re-covers every one of them from the journal.
+            route(InboundEvent(store.sessionId, 5, AcpEvent.AgentChunk("late")))
+            route(InboundEvent(store.sessionId, 6, AcpEvent.AgentChunk("tail")))
+            advanceUntilIdle()
+
+            assertEquals(4L, store.lastSeq)
+            assertTrue(store.messages.value.none { it.text == "late" || it.text == "tail" })
+            assertTrue(store.resetReplayPending)
+
+            // Seq-0 frames are unjournaled live traffic — never replayable,
+            // so the stale fence must not swallow them.
+            assertTrue(store.dropStaleJournaled(5))
+            assertFalse(store.dropStaleJournaled(0))
         }
 
     @Test

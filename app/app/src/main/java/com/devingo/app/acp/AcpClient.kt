@@ -508,12 +508,10 @@ open class AcpClient(
         cwd: String,
         agentType: AgentType = AgentType.Default,
         refusalFallback: String = "",
-        recoveryOnly: Boolean = false,
     ): SessionNewResult {
         val meta = buildJsonObject {
             if (agentType != AgentType.Default) put("devingo/agentType", agentType.wire)
             if (refusalFallback.isNotBlank()) put("devingo/refusalFallback", refusalFallback.trim())
-            if (recoveryOnly) put("devingo/recoveryOnly", true)
         }
         val result = request(
             AcpMethods.SESSION_LOAD,
