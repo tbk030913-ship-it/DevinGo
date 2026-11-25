@@ -3,6 +3,9 @@ package com.devingo.app
 import com.devingo.app.acp.AcpEvent
 import com.devingo.app.acp.AttachResult
 import com.devingo.app.acp.InboundEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -10,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.coroutines.coroutineContext
 
 class Replay_BTest {
 
@@ -549,4 +553,55 @@ class Replay_BTest {
             ))
             assertEquals(1, resetReattaches)
         }
+
+    @Test
+    fun `drop cancels a pending attach response boundary wait`() =
+        sessionStoreHarnessTest {
+            val token = store.beginReplay()
+            val waiter = CoroutineScope(coroutineContext).async {
+                store.awaitAttachResponseBoundary(token)
+            }
+            advanceUntilIdle()
+            assertTrue(waiter.isActive)
+
+            // SessionDeleted can drop the store before the ordered boundary
+            // event is routed. The wait must end with the store instead of
+            // parking the serial reattach path forever.
+            store.drop()
+            advanceUntilIdle()
+
+            assertTrue(waiter.isCancelled)
+            waiter.cancel()
+        }
+
+    @Test
+    fun `resolution tombstone suppresses a late permission request copy`() =
+        sessionStoreHarnessTest {
+            // The ordered resolution can win the race with the concurrently
+            // launched request handler. The late request copy belongs to an
+            // already-settled bridge request: no ghost card, no answer.
+            store.resolvePeerRequest(42)
+            val req = com.devingo.app.acp.IncomingRequest(
+                JsonPrimitive(42),
+                "session/request_permission",
+                buildJsonObject {
+                    put("sessionId", store.sessionId)
+                    put("toolCall", buildJsonObject {
+                        put("toolCallId", "tc-1")
+                        put("title", "dangerous tool")
+                    })
+                    put("options", JsonArray(emptyList()))
+                },
+                store.sessionId,
+                seq = 7,
+            )
+            var responded = false
+            req.responder = { _, _ -> responded = true }
+
+            store.handleAgentRequest(req)
+
+            assertEquals(0, store.pendingPermissionCount.value)
+            assertFalse(responded)
+        }
+
 }

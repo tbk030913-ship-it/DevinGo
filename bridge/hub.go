@@ -1549,6 +1549,16 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 	if len(targets) == 0 && (s == nil || len(s.pending) == 1) {
 		pushText = pushTextFor(head.Method)
 	}
+	// Session-scoped requests must leave in the same critical section that
+	// journaled them. Releasing the lock first lets an attach squeeze its
+	// response+backlog between journal and live delivery, after which the
+	// live copy becomes a post-boundary twin and breaks the client's wire
+	// ordering invariant.
+	if s != nil {
+		for _, c := range targets {
+			h.deliverLocked(c, reqEntry.seqed)
+		}
+	}
 	h.mu.Unlock()
 
 	if pushText != "" {
@@ -1564,10 +1574,6 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 		for _, c := range targets {
 			h.deliver(c, wire)
 		}
-		return
-	}
-	for _, c := range targets {
-		h.deliver(c, reqEntry.seqed)
 	}
 }
 

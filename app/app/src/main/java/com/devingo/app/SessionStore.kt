@@ -485,6 +485,15 @@ class SessionStore(
     private val secretQueue = ArrayDeque<PendingSecret>()
     private val openSecrets = mutableMapOf<Long, SecretEntry>()
     /**
+     * Resolutions can win the race against the concurrently-launched agent
+     * request handler. Remember them briefly so the late request registers
+     * as already-resolved instead of resurfacing as a ghost card. Bridge
+     * request ids are monotonic within a process lifetime, so a bounded
+     * tombstone set cannot suppress a different future request.
+     */
+    private val resolvedRequestTombstones = mutableSetOf<Long>()
+    private val resolvedRequestTombstoneOrder = ArrayDeque<Long>()
+    /**
      * Unique negative keys for requests whose wire id isn't an integer —
      * a shared -1 would collapse every keyless request onto one entry and
      * the second would be mistaken for a re-delivery of the first.
@@ -1024,7 +1033,16 @@ class SessionStore(
         // them into the fresh replay would alias/duplicate. Pending
         // permission/elicitation cards survive on the bridge's own
         // re-delivery when the load commits, not on these journaled copies.
+        // Interactive-resolution facts are the exception: the transcript
+        // replay cannot reconstruct them, and the bridge does not re-deliver
+        // a resolution for a request it already settled. Carry just those
+        // control facts through; their tombstones make a late request copy
+        // close immediately instead of surfacing as a ghost card.
+        val controlFacts = deferredLive.filter {
+            it.event is AcpEvent.PermissionResolved || it.event is AcpEvent.ElicitationComplete
+        }
         deferredLive.clear()
+        deferredLive.addAll(controlFacts)
         deferredAtAttachResponse = -1
         // Keep the outer beginReplay's rewind cursor: a failed load can
         // leave the bridge's rolled-back old epoch perfectly valid, and
@@ -1095,6 +1113,12 @@ class SessionStore(
         clearElicitations()
         clearSecrets()
         deferredLive.clear()
+        // An attach continuation may be waiting for this store's ordered
+        // response boundary on ConnectionManager's scope rather than the
+        // store scope. Cancel the signal explicitly or a deleted session can
+        // park that continuation (and the serial reattach loop) forever.
+        attachBoundarySignal?.cancel()
+        attachBoundarySignal = null
         scope.coroutineContext[Job]?.cancel()
     }
 
@@ -2896,6 +2920,13 @@ class SessionStore(
         }
     }
 
+    /** Must be called under [requestLock]. */
+    private fun isResolvedRequestTombstoneLocked(requestId: Long?): Boolean =
+        requestId != null && requestId >= 0 && requestId in resolvedRequestTombstones
+
+    private fun isResolvedRequestTombstone(requestId: Long?): Boolean =
+        synchronized(requestLock) { isResolvedRequestTombstoneLocked(requestId) }
+
     private suspend fun handlePermission(req: IncomingRequest) {
         val params = req.params?.let {
             runCatching { json.decodeFromJsonElement<RequestPermissionParams>(it) }.getOrNull()
@@ -2917,6 +2948,10 @@ class SessionStore(
         // One lock covers map + queue — a teardown between them would
         // orphan the card.
         synchronized(requestLock) {
+            // Re-check at registration time: the ordered resolution may have
+            // landed after this concurrent handler started but before it got
+            // here. Leaving the card now would make it unanswerable forever.
+            if (isResolvedRequestTombstoneLocked(requestId)) return
             openRequests[requestId] = entry
             permissionQueue.addLast(pending)
             _pendingPermission.value = permissionQueue.firstOrNull()
@@ -2953,6 +2988,12 @@ class SessionStore(
      */
     fun resolvePeerRequest(requestId: Long) {
         synchronized(requestLock) {
+            if (resolvedRequestTombstones.add(requestId)) {
+                resolvedRequestTombstoneOrder.addLast(requestId)
+                while (resolvedRequestTombstoneOrder.size > 256) {
+                    resolvedRequestTombstones.remove(resolvedRequestTombstoneOrder.removeFirst())
+                }
+            }
             openRequests[requestId]?.let {
                 it.resolvedByPeer = true
                 it.pending.choice.complete(RESOLVED_BY_PEER)
@@ -3001,6 +3042,7 @@ class SessionStore(
         // One lock covers map + queue — a teardown between them would
         // orphan the card.
         synchronized(requestLock) {
+            if (isResolvedRequestTombstoneLocked(requestId)) return
             openElicitations[requestId] = entry
             elicitationQueue.addLast(pending)
             _pendingElicitation.value = elicitationQueue.firstOrNull()
@@ -3170,6 +3212,7 @@ class SessionStore(
                 ?.let { it.value.req = req; return }
         }
         val entry = req.params?.let { presentSecret(it, req) } ?: run {
+            if (isResolvedRequestTombstone(req.requestKey)) return
             req.respondError(-32602, "invalid params")
             return
         }
@@ -3206,6 +3249,7 @@ class SessionStore(
         // One lock covers map + queue — a teardown between them would
         // orphan the card.
         synchronized(requestLock) {
+            if (req != null && isResolvedRequestTombstoneLocked(requestId)) return null
             openSecrets[requestId] = entry
             secretQueue.addLast(pending)
             _pendingSecret.value = secretQueue.firstOrNull()

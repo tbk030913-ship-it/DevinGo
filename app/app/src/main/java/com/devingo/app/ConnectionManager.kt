@@ -756,6 +756,13 @@ class ConnectionManager private constructor(private val app: Application) {
                 // deferred frames are split exactly at the response's wire
                 // position before endReplay/drainDeferred runs.
                 store.awaitAttachResponseBoundary(boundaryToken)
+                // A session_deleted frame ordered before this response may
+                // already have dropped/replaced the store. Continuing would
+                // revive transcript state nobody owns; end this attempt and
+                // let the deletion stand.
+                if (stores[store.sessionId] !== store) {
+                    throw CancellationException("session store replaced during attach")
+                }
                 if (r.needLoad) {
                     // needLoad + reset: even the fresh epoch no longer fits
                     // the bridge's ring — the replacement this client needs
