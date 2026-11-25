@@ -695,7 +695,7 @@ class ConnectionManager private constructor(private val app: Application) {
                     // the store's cursor instead of re-binding a deaf store.
                     bindStore(existing)
                     try {
-                        attachStore(existing, announce = false)
+                        attachRecovery(existing, announce = false)
                         existing.append(
                             Kind.System, "已重连并恢复会话", transport = true,
                         )
@@ -755,6 +755,9 @@ class ConnectionManager private constructor(private val app: Application) {
                 } else {
                     store.markAttached(r)
                 }
+                // The pending reset clears when the replacement backlog
+                // commits inside the store — not here, where a mid-backlog
+                // disconnect could still lose it.
                 if (announce) {
                     store.append(
                         Kind.System, "会话已恢复 · ${store.cwd}",
@@ -772,6 +775,21 @@ class ConnectionManager private constructor(private val app: Application) {
                 // them twice.
                 store.drainDeferred().forEach { route(it, fromDrain = true) }
             }
+        }
+    }
+
+    /** Recovery attach: a pending epoch reset always re-reads from zero first. */
+    private suspend fun attachRecovery(store: SessionStore, announce: Boolean) {
+        if (store.resetReplayPending) {
+            attachStore(
+                store,
+                announce = announce,
+                replayFromSeq = 0,
+                replaceTranscript = true,
+                allowLoadFallback = false,
+            )
+        } else {
+            attachStore(store, announce = announce)
         }
     }
 
@@ -947,7 +965,7 @@ class ConnectionManager private constructor(private val app: Application) {
         if (reattachJobs[store.sessionId]?.isActive == true) return
         reattachJobs[store.sessionId] = scope.launch {
             try {
-                attachStore(store, announce = false)
+                attachRecovery(store, announce = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -960,8 +978,11 @@ class ConnectionManager private constructor(private val app: Application) {
      * A committed load reset supersedes the whole local transcript. Re-read
      * the fresh journal epoch from afterSeq=0; never fall back to
      * session/load here, which would reset the bridge journal yet again.
+     * The pending flag is set before scheduling so a socket drop or an
+     * attach failure cannot make the reset requirement disappear.
      */
     private fun reattachReset(store: SessionStore) {
+        store.markResetReplayPending()
         if (!socketLive) return
         reattachJobs.remove(store.sessionId)?.cancel()
         reattachJobs[store.sessionId] = scope.launch {
@@ -1533,7 +1554,7 @@ class ConnectionManager private constructor(private val app: Application) {
         for (store in stores.values) {
             if (store.attached) continue
             try {
-                attachStore(store, announce = false)
+                attachRecovery(store, announce = false)
                 store.append(Kind.System, "已重连并恢复会话", transport = true)
             } catch (e: CancellationException) {
                 throw e
@@ -1697,6 +1718,17 @@ class ConnectionManager private constructor(private val app: Application) {
             // now may arrive AGAIN inside the attach backlog — park it and
             // let drainDeferred replay whatever the backlog didn't cover.
             if (store.deferIfReplaying(ev)) return
+            // A control marker is the reason the gap exists, not ordinary
+            // traffic: after a load window the first frame a subscriber sees
+            // can be the journaled session_resync itself. Intercepting it as
+            // a gap would suppress reset:true forever. Trigger the marker's
+            // recovery at the PRE-gap cursor instead; the replay re-delivers
+            // the marker in order. Other live frames keep the gap path below.
+            val resync = ev.event as? AcpEvent.SessionResync
+            if (resync != null && ev.seq > 0 && store.liveGap(ev.seq)) {
+                if (resync.reset) reattachReset(store) else reattach(store)
+                return
+            }
             // A live frame skipping ahead of the cursor means the gateway
             // withheld journaled entries (another client's load window, or
             // a plain journal hole): re-attach at the PRE-gap cursor and

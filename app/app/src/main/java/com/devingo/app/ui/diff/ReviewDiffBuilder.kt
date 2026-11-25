@@ -934,7 +934,9 @@ internal fun buildReviewFilesFromToolDiffs(diffs: List<ToolDiff>): List<ReviewDi
     val merged = LinkedHashMap<String, Pair<String?, String>>()
     diffs.forEach { d ->
         val prev = merged[d.path]
-        merged[d.path] = (prev?.first ?: d.oldText) to d.newText
+        // A creation's first oldText is null; the elvis form would adopt the
+        // follow-up edit's oldText and render the net creation as a phantom edit.
+        merged[d.path] = (if (prev != null) prev.first else d.oldText) to d.newText
     }
     return merged.entries.map { (path, texts) ->
         buildReviewFileFromTexts("f:$path", path, texts.first, texts.second)

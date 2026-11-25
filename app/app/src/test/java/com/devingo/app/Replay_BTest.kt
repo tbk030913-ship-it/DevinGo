@@ -5,6 +5,7 @@ import com.devingo.app.acp.AttachResult
 import com.devingo.app.acp.InboundEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Replay_BTest {
@@ -105,5 +106,84 @@ class Replay_BTest {
                 store.messages.value.count { it.kind == Kind.Agent && it.text == "world" },
             )
             assertFalse(store.messages.value.any { it.text == "hellohello" })
+        }
+
+    @Test
+    fun `reset resync marker skipping ahead is not swallowed as a live gap`() =
+        sessionStoreHarnessTest {
+            var resetReattaches = 0
+            var incrementalReattaches = 0
+
+            // Same ordering as ConnectionManager.route for this control-frame
+            // edge: the resync marker gets its recovery before the generic
+            // live-gap drop, and the pre-gap cursor is left untouched.
+            fun route(ev: InboundEvent) {
+                if (store.consumeBacklogEcho(ev)) return
+                if (store.deferIfReplaying(ev)) return
+                val resync = ev.event as? AcpEvent.SessionResync
+                if (resync != null && ev.seq > 0 && store.liveGap(ev.seq)) {
+                    if (resync.reset) resetReattaches++ else incrementalReattaches++
+                    return
+                }
+                if (ev.seq > 0 && store.liveGap(ev.seq)) {
+                    incrementalReattaches++
+                    return
+                }
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                if (resync != null && store.isLive(ev.seq)) {
+                    if (resync.reset) {
+                        resetReattaches++
+                    } else {
+                        incrementalReattaches++
+                    }
+                }
+            }
+
+            store.noteSeq(5)
+            route(InboundEvent(store.sessionId, 9, AcpEvent.SessionResync(reset = true, epoch = 2)))
+
+            assertEquals(1, resetReattaches)
+            assertEquals(0, incrementalReattaches)
+            assertEquals(5L, store.lastSeq)
+        }
+
+    @Test
+    fun `pending reset survives failed re-read and clears when replacement commits`() =
+        sessionStoreHarnessTest {
+            fun route(ev: InboundEvent) {
+                if (store.consumeBacklogEcho(ev)) return
+                if (store.deferIfReplaying(ev)) return
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                store.onEvent(ev.event, ev.seq)
+            }
+
+            store.append(Kind.Agent, "old transcript")
+            store.noteSeq(5)
+            store.markResetReplayPending()
+
+            // First reset re-read fails after staging had started: the old
+            // transcript and pre-attach cursor survive, and the reset need
+            // remains pending for the next reconnect/reattach.
+            store.beginReplay(replayFromSeq = 0, replaceTranscript = true)
+            store.noteSeq(8)
+            store.endReplay()
+            assertTrue(store.resetReplayPending)
+            assertEquals(5L, store.lastSeq)
+            assertEquals(listOf("old transcript"), store.messages.value.map { it.text })
+
+            // The retry's attach result alone does not clear the need: the
+            // replacement backlog must actually commit. Frames 6/7 stand in
+            // for the fresh epoch streamed after the attach response.
+            store.beginReplay(replayFromSeq = 0, replaceTranscript = true)
+            store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 7))
+            store.endReplay()
+            assertTrue(store.resetReplayPending)
+
+            route(InboundEvent(store.sessionId, 6, AcpEvent.UserChunk("fresh")))
+            route(InboundEvent(store.sessionId, 7, AcpEvent.SessionResync(reset = true, epoch = 2)))
+            advanceUntilIdle()
+
+            assertFalse(store.resetReplayPending)
+            assertEquals(listOf("fresh"), store.messages.value.map { it.text })
         }
 }

@@ -637,13 +637,18 @@ class SessionStore(
     /** Swap the staged transcript in atomically; no-op outside staging. */
     private fun commitStaged() {
         val s = staged ?: return
-        if (remapTimingsOnCommit) remapLoadTimings()
+        val resetReplay = remapTimingsOnCommit
+        if (resetReplay) remapLoadTimings()
         remapTimingsOnCommit = false
         staged = null
         stagedUntilSeq = 0
         stagedJob?.cancel()
         stagedJob = null
         _messages.value = s
+        // Only the replacement copy's atomic commit proves the reset re-read
+        // reached the transcript. An attach result alone is too early: a
+        // socket drop mid-backlog discards this staged copy and must retry.
+        if (resetReplay) clearResetReplayPending()
     }
 
     /**
@@ -744,6 +749,23 @@ class SessionStore(
     private val backlogEchoSeqs = HashSet<DeferredCopyKey>()
     /** High-water seq of the attach backlog being covered; 0 outside attach. */
     private var attachBacklogEndSeq = 0L
+
+    /**
+     * A committed reset marker was seen but its afterSeq=0 re-read has not
+     * completed yet. Disconnects and transient attach failures keep this set;
+     * only a successful replacement replay may clear it. ConnectionManager
+     * owns the retry scheduling, the store owns the durable truth.
+     */
+    @Volatile var resetReplayPending = false
+        private set
+
+    fun markResetReplayPending() {
+        resetReplayPending = true
+    }
+
+    private fun clearResetReplayPending() {
+        resetReplayPending = false
+    }
 
     /**
      * An attach replay is streaming in: suppress live-turn inference and
