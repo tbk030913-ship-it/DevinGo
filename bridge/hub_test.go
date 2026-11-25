@@ -1720,3 +1720,136 @@ func TestAttachSeesConfigChanges(t *testing.T) {
 	a.awaitID(t, 5, 20*time.Second)
 	check(6, "ask", "after current_mode_update")
 }
+
+// T2.5: a single frame bigger than journalMaxBytes must not wipe the
+// ring — the entry just written is always kept, and ordinary frames
+// appended afterwards evict it in order.
+func TestJournalOversizedFrameKept(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.getSessionLocked("BIG", "")
+
+	big := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"pad":"` +
+		strings.Repeat("x", journalMaxBytes) + `"}}`)
+	if len(big) <= journalMaxBytes {
+		t.Fatalf("test frame %d bytes is not oversized", len(big))
+	}
+	h.appendLocked(s, jNotif, big, "")
+	if len(s.journal) != 1 {
+		t.Fatalf("oversized frame wiped the journal: %d entries left, want 1", len(s.journal))
+	}
+	if s.jBytes != len(big) {
+		t.Fatalf("jBytes = %d, want %d (the one oversized frame)", s.jBytes, len(big))
+	}
+
+	// Ordinary frames afterwards push the oversized one out in order.
+	h.appendLocked(s, jNotif, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}`), "")
+	h.appendLocked(s, jNotif, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"n":2}}`), "")
+	if len(s.journal) != 2 {
+		t.Fatalf("journal = %d entries, want 2 (oversized evicted, small kept)", len(s.journal))
+	}
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), `"pad"`) {
+			t.Fatal("oversized frame survived the eviction it should have lost to")
+		}
+	}
+	if got, want := s.jBytes, len(s.journal[0].frame)+len(s.journal[1].frame); got != want {
+		t.Fatalf("jBytes = %d, want %d after eviction", got, want)
+	}
+}
+
+// T2.6: replay wires are pre-rendered at journal time — the bytes a live
+// subscriber receives must be byte-identical to what an attaching client
+// replays for the same entry (same _seq, same payload).
+func TestReplayWireByteIdenticalToLive(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	b.awaitID(t, 1, 20*time.Second)
+	b.drain(300 * time.Millisecond)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	// Capture the live update frames b saw, keyed by _seq.
+	live := map[int]string{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] != "session/update" {
+			continue
+		}
+		seq := int(m["_seq"].(float64))
+		raw, _ := json.Marshal(m)
+		live[seq] = string(raw)
+	}
+	if len(live) == 0 {
+		t.Fatal("no live session/update frames captured")
+	}
+
+	// Replay from scratch: the same seqs must decode to the same frames.
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res := mustAttachResult(t, c, 1)
+	lastSeq := int(res["lastSeq"].(float64))
+	replayed := 0
+	for i := 0; i < lastSeq; i++ {
+		m := c.next(t, 10*time.Second)
+		if m["method"] != "session/update" {
+			continue
+		}
+		seq := int(m["_seq"].(float64))
+		raw, _ := json.Marshal(m)
+		if live[seq] != string(raw) {
+			t.Fatalf("replayed seq %d differs from live wire:\nlive:   %s\nreplay: %s", seq, live[seq], raw)
+		}
+		replayed++
+	}
+	if replayed != len(live) {
+		t.Fatalf("replayed %d updates, live saw %d", replayed, len(live))
+	}
+}
+
+// BenchmarkAttachReplay times one attach replaying a full journal: 5000
+// entries, 30% jResp (the wrap-marshal-heavy kind). The replay renders
+// every frame under h.mu, so its cost is the time the whole hub stalls.
+func BenchmarkAttachReplay(b *testing.B) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("BENCH", "")
+	s.lastInfo = json.RawMessage(`{"sessionId":"BENCH"}`)
+	for i := 0; i < journalMaxEntries; i++ {
+		if i%10 < 3 {
+			h.appendLocked(s, jResp, json.RawMessage(
+				`{"jsonrpc":"2.0","id":42,"result":{"stopReason":"end_turn","usage":{"tokens":1234}}}`),
+				"session/prompt")
+		} else {
+			h.appendLocked(s, jNotif, json.RawMessage(
+				`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"BENCH","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"some streaming chunk of agent output"}}}}`),
+				"")
+		}
+	}
+	h.mu.Unlock()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c := &Client{hub: h, send: make(chan []byte, journalMaxEntries+512),
+			sessions: map[*Session]bool{}}
+		h.attach(c, rawInt(1), "BENCH", 0, "")
+		h.mu.Lock()
+		h.unsubscribeLocked(c, s)
+		h.mu.Unlock()
+	}
+}

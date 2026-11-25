@@ -78,6 +78,15 @@ type journalEntry struct {
 	// prompt-result (a turn boundary) from any other session-scoped call's
 	// response — an unrelated error frame is NOT a turn end.
 	method string
+	// Delivery wires rendered once at journal time: seqed is the frame
+	// with "_seq" spliced in; wrapped (jResp only) is the _devingo/event
+	// re-envelope for non-requester audiences. Attach replays stream up to
+	// journalMaxEntries of these under h.mu — pre-rendering turns the
+	// per-entry cost from two json.Marshal round-trips into a channel
+	// send, so the lock is held for microseconds per entry instead of
+	// microseconds of marshaling per entry.
+	seqed   []byte
+	wrapped []byte
 }
 
 // agentReq is an unanswered agent->client request (a permission prompt or a
@@ -1075,12 +1084,12 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 		return
 	}
 	entry := h.appendLocked(s, jResp, raw, cr.method)
-	h.deliverLocked(cr.client, withSeq(entry))
+	h.deliverLocked(cr.client, entry.seqed)
 	// Other subscribers learn the turn state changed via the wrapped copy.
-	if wrapped := wrapEventFrame(s.id, entry); len(wrapped) > 0 {
+	if len(entry.wrapped) > 0 {
 		for sub := range s.subs {
 			if sub != cr.client {
-				h.deliverLocked(sub, wrapped)
+				h.deliverLocked(sub, entry.wrapped)
 			}
 		}
 	}
@@ -1115,12 +1124,13 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 
 	var s *Session
 	var targets []*Client
+	var reqEntry journalEntry
 	if sid != "" {
 		s = h.getSessionLocked(sid, p.key)
 		ar.session = s
 		s.pending[internal] = ar
-		entry := h.appendLocked(s, jReq, wire, "")
-		ar.seq = entry.seq
+		reqEntry = h.appendLocked(s, jReq, wire, "")
+		ar.seq = reqEntry.seq
 		targets = h.agentReqTargetsLocked(s, head.Method)
 	} else {
 		for c := range h.clients {
@@ -1163,9 +1173,8 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 		}
 		return
 	}
-	wireOut := withSeq(journalEntry{seq: ar.seq, frame: ar.frame})
 	for _, c := range targets {
-		h.deliver(c, wireOut)
+		h.deliver(c, reqEntry.seqed)
 	}
 }
 
@@ -1250,7 +1259,6 @@ func (h *Hub) devinNotification(p *devinProc, line []byte, head rpcHead) {
 			s.syncConfigLocked(env.Params.Update.sessionConfigPatch)
 		}
 	}
-	wire := withSeq(entry)
 	pool := s.subs
 	if len(s.loaders) > 0 {
 		pool = make(map[*Client]bool, len(s.loaders))
@@ -1259,7 +1267,7 @@ func (h *Hub) devinNotification(p *devinProc, line []byte, head rpcHead) {
 		}
 	}
 	for c := range pool {
-		h.deliverLocked(c, wire)
+		h.deliverLocked(c, entry.seqed)
 	}
 	// A lazily-created session (foreign sid) has nobody to keep it alive —
 	// arm the idle grace so it doesn't linger forever. For hosted sessions
@@ -1654,12 +1662,14 @@ func (h *Hub) detach(c *Client, id json.RawMessage, sid string) {
 
 // replayWireLocked renders a journal entry for a re-attaching client:
 // request/notification frames verbatim with _seq, client-request results
-// wrapped as _devingo/event (their ids belong to other connections).
+// wrapped as _devingo/event (their ids belong to other connections). Both
+// wires were rendered once at journal time — replaying a full ring no
+// longer re-marshals every entry under h.mu.
 func (h *Hub) replayWireLocked(s *Session, e journalEntry) []byte {
 	if e.kind == jResp {
-		return wrapEventFrame(s.id, e)
+		return e.wrapped
 	}
-	return withSeq(e)
+	return e.seqed
 }
 
 // ------------------------------------------------------------ sessions ---
@@ -1705,15 +1715,21 @@ func (s *Session) hasEntry(seq uint64) bool {
 }
 
 // appendLocked journals one frame, evicting the oldest entries past the
-// ring caps. Pending approvals keep their own copy in agentReq.frame, so
-// eviction never strands an unanswered request.
+// ring caps — but never the entry just written: a single frame bigger
+// than journalMaxBytes would otherwise evict the entire ring including
+// itself, wiping the journal. Pending approvals keep their own copy in
+// agentReq.frame, so eviction never strands an unanswered request.
 func (h *Hub) appendLocked(s *Session, kind byte, frame json.RawMessage, method string) journalEntry {
 	e := journalEntry{seq: s.nextSeq, kind: kind, method: method,
 		frame: append(json.RawMessage(nil), frame...)}
+	e.seqed = withSeq(e)
+	if kind == jResp {
+		e.wrapped = wrapEventFrame(s.id, e)
+	}
 	s.nextSeq++
 	s.journal = append(s.journal, e)
 	s.jBytes += len(e.frame)
-	for len(s.journal) > 0 &&
+	for len(s.journal) > 1 &&
 		(len(s.journal) > journalMaxEntries || s.jBytes > journalMaxBytes) {
 		s.jBytes -= len(s.journal[0].frame)
 		// Zero the slot before reslicing: the backing array stays
@@ -1730,17 +1746,16 @@ func (h *Hub) appendLocked(s *Session, kind byte, frame json.RawMessage, method 
 // just resolved the approval). Used for permission_resolved / agent_dead.
 func (h *Hub) broadcastJournalLocked(s *Session, frame json.RawMessage, except *Client) {
 	entry := h.appendLocked(s, jNotif, frame, "")
-	wire := withSeq(entry)
 	for c := range s.subs {
 		if c != except {
-			h.deliverLocked(c, wire)
+			h.deliverLocked(c, entry.seqed)
 		}
 	}
 	// Loaders too: during a load window they own the delivery pool, and a
 	// loader must still see live permission_resolved/agent_dead markers.
 	for c := range s.loaders {
 		if c != except && !s.subs[c] {
-			h.deliverLocked(c, wire)
+			h.deliverLocked(c, entry.seqed)
 		}
 	}
 }
