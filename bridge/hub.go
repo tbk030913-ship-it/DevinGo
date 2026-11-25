@@ -376,21 +376,49 @@ func (p *devinProc) run() {
 		// same way (devin-strings.txt).
 		cmd.Env = append(os.Environ(), "DEVIN_REFUSAL_FALLBACK="+p.refusalFallback)
 	}
-	cmd.Stderr = &stderrLogger{}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		p.failInit(fmt.Errorf("stdin pipe: %w", err))
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
+	// stdout/stderr are parent's own os.Pipe pairs handed to the child as
+	// *os.File — with StdoutPipe/cmd.Stderr-as-Writer, Wait would block on
+	// Go's copying goroutines, which grandchildren inheriting the handles
+	// (npx, MCP servers — the runDevinOutput lesson) hold open long after
+	// devin itself died, wedging procDied and s.running with them. Direct
+	// files make Wait return at process exit; the read ends are ours to
+	// drain and close (T2.1).
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		p.failInit(fmt.Errorf("stdout pipe: %w", err))
 		return
 	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		p.failInit(fmt.Errorf("stderr pipe: %w", err))
+		return
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		stderrR.Close()
+		stderrW.Close()
+		p.failInit(fmt.Errorf("stdin pipe: %w", err))
+		return
+	}
 	if err := cmd.Start(); err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		stderrR.Close()
+		stderrW.Close()
 		p.failInit(fmt.Errorf("start %s acp: %w", *devinBin, err))
 		return
 	}
+	// The parent's write ends close immediately after Start — EOF on the
+	// read ends then means the child (and every inheriting grandchild) is
+	// done writing.
+	stdoutW.Close()
+	stderrW.Close()
 	p.hub.mu.Lock()
 	p.cmd, p.stdin, p.pid = cmd, stdin, cmd.Process.Pid
 	p.hub.mu.Unlock()
@@ -400,8 +428,12 @@ func (p *devinProc) run() {
 		log.Printf("[%d] devin acp started (agentType=%q refusalFallback=%q)",
 			p.pid, p.agentType, p.refusalFallback)
 	}
-	go p.readLoop(stdout)
-	go p.watch(cmd)
+	readDone := make(chan struct{})
+	go p.readLoop(stdoutR, readDone)
+	go func() {
+		_, _ = io.Copy(&stderrLogger{}, stderrR)
+	}()
+	go p.watch(cmd, readDone, stdoutR, stderrR)
 
 	if _, err := p.hub.callDevin(p, initReadyTimeout, "initialize", gatewayInitParams()); err != nil {
 		p.failInit(fmt.Errorf("gateway initialize: %w", err))
@@ -514,7 +546,8 @@ func (p *devinProc) failInit(err error) {
 	p.hub.procDied(p, err)
 }
 
-func (p *devinProc) readLoop(stdout io.Reader) {
+func (p *devinProc) readLoop(stdout io.Reader, done chan<- struct{}) {
+	defer close(done)
 	br := bufio.NewReaderSize(stdout, 1<<20)
 	for {
 		line, err := br.ReadBytes('\n')
@@ -528,13 +561,27 @@ func (p *devinProc) readLoop(stdout io.Reader) {
 	}
 }
 
-func (p *devinProc) watch(cmd *exec.Cmd) {
+func (p *devinProc) watch(cmd *exec.Cmd, readDone <-chan struct{}, stdoutR, stderrR *os.File) {
 	err := cmd.Wait()
+	// stdout's tail must reach clients before the death is announced: the
+	// final frames (often the last prompt's real result) can still sit in
+	// the pipe when Wait returns. EOF normally lands right behind the
+	// exit; grandchildren inheriting the write end can stall it forever,
+	// so the drain is bounded — correctness of the death signal wins.
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+	}
 	if err != nil {
 		p.hub.procDied(p, fmt.Errorf("devin acp exited: %w", err))
 	} else {
 		p.hub.procDied(p, errors.New("devin acp exited"))
 	}
+	// Unblock readers still parked on the pipes — a grandchild may hold
+	// the write ends open long after death. Process state is already
+	// final; lingering goroutines would only leak.
+	stdoutR.Close()
+	stderrR.Close()
 }
 
 // procDied fails everything parked on the dead process and turns every

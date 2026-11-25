@@ -50,7 +50,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
+	"time"
 )
 
 type rpc = map[string]any
@@ -102,7 +104,31 @@ func notifyUpdate(sid, text string) {
 }
 
 func main() {
+	// Re-executed as "orphan-child": a grandchild that outlives the parent
+	// while holding its stdout/stderr handles — the T2.1 wedge case. It
+	// chdirs away first: the inherited working directory is the test's
+	// tempdir, which Windows won't delete while a process stands in it.
+	if len(os.Args) > 1 && os.Args[1] == "orphan-child" {
+		_ = os.Chdir(os.TempDir())
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	}
 	stats := os.Getenv("DEVINGO_TEST_STATS")
+	// DEVINGO_TEST_ORPHAN spawns the orphan grandchild at boot, before the
+	// parent exits on test/die — cmd.Wait must still return promptly.
+	if os.Getenv("DEVINGO_TEST_ORPHAN") != "" {
+		child := exec.Command(os.Args[0], "orphan-child")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err == nil {
+			if stats != "" {
+				if f, ferr := os.OpenFile(stats, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
+					f.WriteString("ORPHAN-SPAWNED\n")
+					f.Close()
+				}
+			}
+		}
+	}
 	// DEVINGO_DIE_ONCE names a flag file: the first boot creates it and
 	// exits before answering anything, so the respawn-retry test gets a
 	// failed handshake; the file then gates later boots healthy.
@@ -204,6 +230,12 @@ func main() {
 				}})
 			}
 			respond(id, rpc{"stopReason": "end_turn"})
+			if strings.Contains(text, "EXITAFTER") {
+				// Die the instant the real result is on the wire: the
+				// client must still see this result, not a process-died
+				// error — stdout's tail drains before procDied (T2.1).
+				os.Exit(0)
+			}
 		case "session/list":
 			if params["content_search"] == "HANG" {
 				// Never responds — keeps _devingo/sessions in-flight so
@@ -216,6 +248,11 @@ func main() {
 		case "test/hang":
 			// Never responds: leaves the client request in-flight so a
 			// process death must error it (proc-death test).
+		case "test/die":
+			// Exits without responding — the orphan-grandchild wedge test
+			// (T2.1): procDied must fire even while the grandchild holds
+			// the stdout/stderr handles open.
+			os.Exit(0)
 		case "test/ghost":
 			// Emits traffic for a session the hub never hosted — exercises
 			// the lazily-created-session path in devinNotification.
@@ -1111,6 +1148,77 @@ func TestProcDeathErrorsInflightAndRespawns(t *testing.T) {
 	}
 	if n := countStats(t, stats, `"method":"initialize"`); n != 2 {
 		t.Fatalf("devin saw %d initialize calls, want 2 (original + respawn)", n)
+	}
+}
+
+// T2.1: devin exits the instant its final result lands in the pipe — the
+// client must still receive the real result, not "devin process died":
+// watch drains stdout's tail (readDone) before procDied errors anything.
+func TestExitResultDrainsBeforeProcDied(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "EXITAFTER"}},
+	})
+	resp := a.awaitID(t, 9, 20*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("final prompt answered with an error instead of its real result: %v", resp["error"])
+	}
+	res, _ := resp["result"].(rpcMsg)
+	if res["stopReason"] != "end_turn" {
+		t.Fatalf("final prompt result = %v, want stopReason end_turn", res)
+	}
+}
+
+// T2.1 (Windows-shaped wedge, exercised on every platform): devin dies
+// while a grandchild still holds its stdout/stderr handles open. Wait
+// must not park on the pipe copy — procDied has to fire within 3s, and
+// the wedged turn count must zero out with it.
+func TestOrphanGrandchildDoesNotWedgeProcDied(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	t.Setenv("DEVINGO_TEST_ORPHAN", "1")
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	// The wedge is only meaningful if the grandchild actually spawned.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(readStats(t, stats), "ORPHAN-SPAWNED") && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), "ORPHAN-SPAWNED") {
+		t.Fatal("orphan grandchild never spawned — test proves nothing")
+	}
+
+	// Pin a turn open, then have devin die without answering anything.
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "STALL"}},
+	})
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	attachRes := mustAttachResult(t, b, 1)
+	if attachRes["running"] != true {
+		t.Fatalf("test setup: running = %v, want true (STALL prompt pins the turn)", attachRes)
+	}
+
+	a.request(t, 77, "test/die", rpcMsg{"sessionId": sid})
+	a.awaitMethod(t, "_devingo/agent_dead", 3*time.Second) // fatally slow if Wait wedges
+
+	bridgeHub.mu.Lock()
+	running := bridgeHub.sessions[sid].running
+	bridgeHub.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("s.running = %d after proc death, want 0", running)
+	}
+	end := b.awaitMethod(t, "_devingo/turn_running", 3*time.Second)
+	if p, _ := end["params"].(rpcMsg); p["running"] != false {
+		t.Fatalf("post-death turn_running params = %v, want running=false", p)
 	}
 }
 
