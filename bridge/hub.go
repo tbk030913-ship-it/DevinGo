@@ -133,7 +133,11 @@ type callResult struct {
 // agent-side — session/load re-hosts them).
 type Session struct {
 	id           string
-	running      int // in-flight session/prompt count (a turn per request)
+	running      int   // in-flight session/prompt count (a turn per request)
+	turnStartedAt int64 // Unix ms when running last went 0 -> 1; 0 when idle.
+	                    // Kept across mid-turn prompt accruals (1 -> 2) so a
+	                    // reconnecting client times the turn from its real
+	                    // start, not from when it attached (C1 / T6.2).
 	inflight     int // in-flight session-scoped requests of any method
 	subs         map[*Client]bool
 	loaders      map[*Client]int // in-flight session/load refcount per client; replay routes only to them
@@ -586,6 +590,7 @@ func (h *Hub) procDied(p *devinProc, cause error) {
 		s.loaders = map[*Client]int{}
 		if s.running > 0 {
 			s.running = 0
+			s.turnStartedAt = 0
 			h.broadcastTurnStateLocked(s)
 		}
 		h.broadcastJournalLocked(s, markerFrame("_devingo/agent_dead",
@@ -792,6 +797,7 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 				s.running++
 				s.lastPrompter = c
 				if s.running == 1 {
+					s.turnStartedAt = time.Now().UnixMilli()
 					h.broadcastTurnStateLocked(s)
 				}
 			}
@@ -815,6 +821,7 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 						s.lastPrompter = nil
 					}
 					if s.running == 0 {
+						s.turnStartedAt = 0
 						h.broadcastTurnStateLocked(s)
 					}
 				}
@@ -1007,6 +1014,7 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 				cr.session.lastPrompter = nil
 			}
 			if cr.session.running == 0 {
+				cr.session.turnStartedAt = 0
 				h.broadcastTurnStateLocked(cr.session)
 			}
 			// Offline push: a turn that just ended with no live audience
@@ -1591,10 +1599,14 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	// bridge restarted. Replaying nothing would diverge silently AND pin
 	// the client's live floor above the new epoch's seqs.
 	if s.earliestSeq() > afterSeq+1 || afterSeq >= s.nextSeq {
-		h.deliverLocked(c, resultFrameRaw(id, mustJSON(map[string]any{
+		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
 			"running": s.running > 0,
-		})))
+		}
+		if s.running > 0 {
+			res["turnStartedAt"] = s.turnStartedAt
+		}
+		h.deliverLocked(c, resultFrameRaw(id, mustJSON(res)))
 		return
 	}
 	// A session the hub never hosted — its entry was lazily created by
@@ -1605,10 +1617,14 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	// whose own session/load is still in flight is exempt: the response
 	// subscribes it anyway.
 	if len(s.lastInfo) == 0 && s.loaders[c] == 0 {
-		h.deliverLocked(c, resultFrameRaw(id, mustJSON(map[string]any{
+		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
 			"running": s.running > 0,
-		})))
+		}
+		if s.running > 0 {
+			res["turnStartedAt"] = s.turnStartedAt
+		}
+		h.deliverLocked(c, resultFrameRaw(id, mustJSON(res)))
 		return
 	}
 	h.subscribeLocked(c, s)
@@ -1626,6 +1642,11 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		"running":           s.running > 0,
 		"lastSeq":           s.nextSeq - 1,
 		"pendingPermission": len(s.pending) > 0,
+	}
+	if s.running > 0 {
+		// Optional on the wire (C1): old bridges simply omit it, and old
+		// clients ignore it — both directions keep working.
+		res["turnStartedAt"] = s.turnStartedAt
 	}
 	if len(s.lastInfo) > 0 {
 		res["session"] = s.lastInfo
@@ -2175,6 +2196,11 @@ func userShellPrompt(head rpcHead) bool {
 // state from this signal instead of inferring it from update frames — a
 // post-end straggler can no longer masquerade as a live turn.
 //
+// running=true frames carry startedAt (Unix ms, optional on the wire): the
+// moment s.running last went 0 -> 1. It does not move when more prompts
+// accrue mid-turn, so a reconnecting client times the turn from its real
+// start rather than from the attach (C1 / T6.2). Old clients ignore it.
+//
 // Live-only, NOT journaled: attach/load already reports the same state
 // atomically in its result, and a journaled copy would consume a _seq that
 // old clients never ack — every turn edge would read as a withheld-frame gap
@@ -2182,10 +2208,14 @@ func userShellPrompt(head rpcHead) bool {
 // inside a session/load replay window.
 // Caller holds h.mu.
 func (h *Hub) broadcastTurnStateLocked(s *Session) {
-	wire := markerFrame("_devingo/turn_running", map[string]any{
+	params := map[string]any{
 		"sessionId": s.id,
 		"running":   s.running > 0,
-	})
+	}
+	if s.running > 0 {
+		params["startedAt"] = s.turnStartedAt
+	}
+	wire := markerFrame("_devingo/turn_running", params)
 	for c := range s.subs {
 		h.deliverLocked(c, wire)
 	}

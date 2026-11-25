@@ -34,7 +34,8 @@ type rpcMsg = map[string]any
 //	session/load -> two replay updates for params.sessionId, then result
 //	session/prompt -> three chunk updates; "PERM" in the prompt text also
 //	                emits session/request_permission with devin-side id 910,
-//	                then the prompt result
+//	                then the prompt result; "STALL" emits nothing and never
+//	                responds (prompt-stall watchdog + open-turn tests)
 //	session/set_config_option -> updates the stub's current mode/model and
 //	                answers with the full configOptions array (as devin does)
 //	session/list -> one canned entry (sessionId S001)
@@ -185,6 +186,12 @@ func main() {
 				if b0, ok := blocks[0].(rpc); ok {
 					text, _ = b0["text"].(string)
 				}
+			}
+			if strings.Contains(text, "STALL") {
+				// Total silence: no chunks, no response. The prompt-stall
+				// watchdog test needs devin to go quiet mid-turn; open-turn
+				// tests use it to keep running pinned at 1.
+				break
 			}
 			notifyUpdate(sid, "chunk-1")
 			notifyUpdate(sid, "chunk-2")
@@ -747,6 +754,110 @@ func TestTurnRunningBroadcast(t *testing.T) {
 	}
 	if len(runs) != 2 || runs[0] != true || runs[1] != false {
 		t.Fatalf("markers after shell+real prompts = %v, want [true false] (real prompt only)", runs)
+	}
+}
+
+// C1 (T6.2 bridge half): running=true markers carry startedAt (Unix ms),
+// pinned at the 0 -> 1 edge across mid-turn prompt accruals; attach and
+// needLoad results mirror it as turnStartedAt; running=false frames and
+// idle attach results omit it. All fields are optional on the wire so old
+// clients keep working.
+func TestTurnStartedAtContract(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	res := mustAttachResult(t, b, 1)
+	if res["running"] != false {
+		t.Fatalf("fresh session attach running = %v, want false", res["running"])
+	}
+	if _, present := res["turnStartedAt"]; present {
+		t.Fatalf("idle attach carries turnStartedAt: %v", res)
+	}
+
+	// A stalled prompt keeps the turn open; startedAt must sit inside the
+	// send-to-signal window.
+	before := time.Now().UnixMilli()
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "STALL"}},
+	})
+	start := b.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	params, _ := start["params"].(rpcMsg)
+	if params["running"] != true {
+		t.Fatalf("turn_running params = %v, want running=true", params)
+	}
+	startedAtF, ok := params["startedAt"].(float64)
+	if !ok {
+		t.Fatalf("running=true marker missing startedAt: %v", params)
+	}
+	startedAt := int64(startedAtF)
+	if startedAt < before-1000 || startedAt > time.Now().UnixMilli()+1000 {
+		t.Fatalf("startedAt = %d, want within [%d, now]", startedAt, before-1000)
+	}
+
+	// A second prompt accruing mid-turn must not move startedAt, and its
+	// completion (running 2 -> 1) emits no edge marker at all.
+	a.request(t, 10, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "concurrent"}},
+	})
+	a.awaitID(t, 10, 20*time.Second)
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/turn_running" {
+			t.Fatalf("mid-turn accrual/completion emitted a turn edge: %v", m)
+		}
+	}
+
+	// attach mid-turn: same instant, under the turnStartedAt key.
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res = mustAttachResult(t, b, 2)
+	if res["running"] != true {
+		t.Fatalf("mid-turn attach running = %v, want true", res)
+	}
+	if got, _ := res["turnStartedAt"].(float64); int64(got) != startedAt {
+		t.Fatalf("attach turnStartedAt = %v, want %d (the marker's startedAt)", res["turnStartedAt"], startedAt)
+	}
+
+	// needLoad results carry it too — a stale-cursor attach while the
+	// turn is open.
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": uint64(1) << 40})
+	res = mustAttachResult(t, b, 3)
+	if res["needLoad"] != true {
+		t.Fatalf("stale-cursor attach needLoad = %v, want true", res)
+	}
+	if got, _ := res["turnStartedAt"].(float64); int64(got) != startedAt {
+		t.Fatalf("needLoad turnStartedAt = %v, want %d", res["turnStartedAt"], startedAt)
+	}
+
+	// Proc death ends the turn: the false edge has no startedAt, and a
+	// post-end attach omits turnStartedAt.
+	bridgeHub.mu.Lock()
+	p := bridgeHub.procs[""]
+	bridgeHub.mu.Unlock()
+	killProcessTree(p.cmd)
+	end := b.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	eparams, _ := end["params"].(rpcMsg)
+	if eparams["running"] != false {
+		t.Fatalf("post-death turn_running params = %v, want running=false", eparams)
+	}
+	if _, present := eparams["startedAt"]; present {
+		t.Fatalf("running=false marker carries startedAt: %v", eparams)
+	}
+	bridgeHub.mu.Lock()
+	ts := bridgeHub.sessions[sid].turnStartedAt
+	bridgeHub.mu.Unlock()
+	if ts != 0 {
+		t.Fatalf("session turnStartedAt = %d after proc death, want 0", ts)
 	}
 }
 
