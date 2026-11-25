@@ -229,4 +229,28 @@ class TranscriptModelTest {
         assertEquals(0 to 0, turn.diffStats)
         assertEquals(0, turn.filesChanged)
     }
+
+    @Test
+    fun `create then edit in one turn merges as net creation`() {
+        // A file written then immediately patched is still a creation —
+        // the merged oldText must stay null, not adopt the second edit's
+        // oldText (the pre-fix elvis bug).
+        val tool = ChatItem(
+            2, Kind.Tool, "编辑",
+            status = "completed",
+            diffs = listOf(
+                ToolDiff("new.kt", null, "v1-line1\nv1-line2"),
+                ToolDiff("new.kt", "v1-line1\nv1-line2", "v2-line1\nv1-line2"),
+            ),
+        )
+        val model = buildTranscriptModel(
+            listOf(item(1, Kind.User), tool),
+            running = false,
+        )
+        val merged = model.diffs.byTurn.values.single().single()
+        assertEquals(null, merged.oldText)
+        assertEquals("v2-line1\nv1-line2", merged.newText)
+        assertEquals(2, merged.additions)
+        assertEquals(0, merged.deletions)
+    }
 }

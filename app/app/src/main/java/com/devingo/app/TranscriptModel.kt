@@ -398,7 +398,10 @@ private fun mergeByPath(diffs: List<ToolDiff>): LinkedHashMap<String, Pair<Strin
     val merged = LinkedHashMap<String, Pair<String?, String>>()
     diffs.forEach { d ->
         val prev = merged[d.path]
-        merged[d.path] = (prev?.first ?: d.oldText) to d.newText
+        // `prev?.first ?: d.oldText` would be wrong here: a file CREATED in
+        // this merge scope carries first=null, and the elvis would adopt the
+        // next edit's oldText — turning net creation into a phantom edit.
+        merged[d.path] = (if (prev != null) prev.first else d.oldText) to d.newText
     }
     return merged
 }
