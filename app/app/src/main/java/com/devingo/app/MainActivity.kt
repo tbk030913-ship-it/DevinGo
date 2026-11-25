@@ -16,15 +16,7 @@ import com.devingo.app.ui.AppShell
 import com.devingo.app.ui.theme.DevinGoTheme
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Toaster
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
 
-@OptIn(kotlinx.coroutines.FlowPreview::class)
 class MainActivity : ComponentActivity() {
 
     private val prefs by lazy { Prefs(this) }
@@ -94,46 +86,9 @@ class MainActivity : ComponentActivity() {
                             SessionService.stop(this@MainActivity)
                         }
                     }
-                    // Live Updates surface: every SessionStore derives its
-                    // own LiveStatus app-side (N6.3); this collector only
-                    // folds them into the aggregate snapshot and pushes —
-                    // deduped + debounced so the service sees real changes.
-                    LaunchedEffect(Unit) {
-                        val cm = ConnectionManager.get(application)
-                        combine(
-                            cm.sessionStatuses,
-                            cm.conn,
-                            cm.pendingApprovals,
-                            prefs.settingsVersion,
-                        ) { _, conn, pendingCount, _ -> conn to pendingCount }
-                            .map { (conn, pendingCount) ->
-                                if ((conn.connected || conn.reconnecting) &&
-                                    prefs.keepAlive
-                                ) {
-                                    // The user is looking at this chat: its
-                                    // finished card collapses back to idle.
-                                    val collapseFor =
-                                        if (AppVisibility.isForeground &&
-                                            AppVisibility.chatVisible
-                                        ) {
-                                            AppVisibility.chatSessionId
-                                        } else {
-                                            null
-                                        }
-                                    cm.activitySnapshot(collapseFor, pendingCount)
-                                        .withPromote(prefs.liveUpdates)
-                                } else {
-                                    null
-                                }
-                            }
-                            .flowOn(Dispatchers.Default)
-                            .filterNotNull()
-                            .distinctUntilChanged()
-                            .debounce(300)
-                            .collect { snapshot ->
-                                SessionService.update(this@MainActivity, snapshot)
-                            }
-                    }
+                    // The persistent-notification pipeline belongs to the
+                    // application-scoped service/ConnectionManager, not this
+                    // destroyable Activity (T1.8).
                     // Live notification actions (允许/拒绝) resolve through the
                     // same path as the in-app permission card — but pinned to
                     // the session the notification was issued for.
@@ -212,6 +167,14 @@ class MainActivity : ComponentActivity() {
         } else {
             vm.resolvePermission(option?.optionId)
         }
+    }
+
+    override fun onDestroy() {
+        // These lambdas close over the ViewModel/composition; dropping them
+        // with the Activity keeps the process-lived service path clean.
+        notifActionHandler = null
+        notifSessionHandler = null
+        super.onDestroy()
     }
 
     override fun onStart() {

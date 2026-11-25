@@ -33,6 +33,7 @@ import com.devingo.app.acp.ToolCallInfo
 import com.devingo.app.acp.strField
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +80,8 @@ class SessionStore(
     private val json: Json,
     private val notifier: SessionNotifier,
     internal val scope: CoroutineScope,
+    /** Heavy prompt block encoding dispatcher; tests pin it to their scheduler. */
+    internal val promptEncodingDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val onSessionReady: ((sessionId: String, cwd: String) -> Unit)? = null,
     /**
      * Fired once when a `_cognition.ai/revert/…` call answers
@@ -146,6 +149,8 @@ class SessionStore(
     private companion object {
         /** Keep at most this many transcript items; oldest beyond the head are dropped. */
         const val MAX_MESSAGES = 1500
+        /** Overshoot tolerated before one batch trim — avoids an O(n) crop per append. */
+        const val CAP_BATCH = 200
         /** Items at the head (session banner, first user prompt) that trimming keeps. */
         const val KEEP_HEAD = 10
         /** Streaming chunks flush to the list at most every this many ms… */
@@ -161,11 +166,13 @@ class SessionStore(
         /** If session/cancel doesn't end the prompt job within this, kill it. */
         const val CANCEL_WATCHDOG_MS = 10_000L
         /**
-         * Combined compressed bytes of one send's attachments (pre-Base64).
-         * Decimal MB: after 4/3 Base64 inflation + JSON envelope this still
-         * lands under the bridge's 4 MiB WS message limit.
+         * Attachment picker reserve within [AcpClient.MAX_FRAME_BYTES]: text,
+         * mention resource-link duplication and the JSON-RPC envelope. The
+         * send path itself estimates against the exact frame cap.
          */
-        const val MAX_ATTACHMENT_BYTES = 3_000_000L
+        const val ATTACHMENT_RESERVE_BYTES = 256 * 1024L
+        /** Conservative per-mention resource-link metadata overhead. */
+        const val MENTION_FRAME_OVERHEAD_BYTES = 4_096L
         /** Sentinel completing a permission whose answer came from a peer client. */
         const val RESOLVED_BY_PEER = "__peer__"
         /**
@@ -322,6 +329,12 @@ class SessionStore(
     private val _turnTimes = MutableStateFlow<Map<Long, TurnTiming>>(emptyMap())
     val turnTimes = _turnTimes.asStateFlow()
 
+    /**
+     * Start of the whole in-flight turn, preserved across mid-turn steers
+     * (unlike the latest user segment's own start). 0 while idle.
+     */
+    private var activeTurnStartMs = 0L
+
     // ---- subagents (A7.4) ------------------------------------------------
     // task/subagent tool calls never become transcript items — they live
     // here and feed the work-log card, the capsule count and the sheets.
@@ -385,6 +398,7 @@ class SessionStore(
     private var modelMsgs: List<ChatItem> = emptyList()
     private var modelRunning = false
     private var modelQueued: List<QueuedPrompt> = emptyList()
+    private var modelSubagentTurnIds: Set<Long> = emptySet()
 
     private var nextItemId = 0L
     private var planItemId: Long? = null
@@ -427,6 +441,14 @@ class SessionStore(
      * socket was down must not pin a stale state past the reconnect.
      */
     private var turnSignalSinceAttach = false
+    /**
+     * Cancel watchdog fired and locally ended the turn. Until the hub's next
+     * turn_running(true) — or a fresh local prompt — job finally blocks must
+     * not resurrect the stale hub state.
+     */
+    private var forcedEnd = false
+
+    private fun canDrain(): Boolean = attached && client.socketOpen
 
     private fun openTurnGate() {
         turnEnded = false
@@ -524,6 +546,7 @@ class SessionStore(
     ) {
         val old = modelMsgs
         if (queued == modelQueued && running == modelRunning &&
+            subagentTurnIds == modelSubagentTurnIds &&
             msgs.size == old.size && msgs.isNotEmpty()
         ) {
             val nl = msgs.last()
@@ -546,6 +569,7 @@ class SessionStore(
         modelMsgs = msgs
         modelRunning = running
         modelQueued = queued
+        modelSubagentTurnIds = subagentTurnIds
         _transcript.value = buildTranscriptModel(msgs, running, queued, subagentTurnIds)
         _streamingTail.value = msgs.lastOrNull()
     }
@@ -665,12 +689,15 @@ class SessionStore(
         result.session?.let { applySessionConfig(it) }
         // The hub's running counts OUR in-flight prompt too — while our
         // job is live it already speaks for the turn; latching remoteTurn
-        // as well would wedge running on past the job's end.
-        remoteTurn = result.running &&
+        // as well would wedge running on past the job's end. A turn_running
+        // marker that arrived inside the attach window is newer than this
+        // snapshot, so don't regress hubTurnRunning from it.
+        if (!turnSignalSinceAttach) hubTurnRunning = result.running
+        remoteTurn = hubTurnRunning &&
             promptJob?.isActive != true && steerJob?.isActive != true
-        hubTurnRunning = result.running
         if (remoteTurn) openTurnGate() else turnEnded = true
         refreshRunning()
+        if (!_ui.value.running && canDrain()) drainQueue()
         // The hub answers attach BEFORE streaming the backlog: keep the
         // staged copy until the cursor's frames have all landed (or the
         // watchdog commits what arrived). No backlog → commit right away.
@@ -709,6 +736,7 @@ class SessionStore(
         attachDefer = true
         attached = false
         replayBaseSeq = lastSeq
+        turnSignalSinceAttach = false
         // Replay appends into a staged copy of the visible transcript; the
         // UI swaps to it atomically when the backlog finishes instead of
         // scrolling item by item.
@@ -754,7 +782,16 @@ class SessionStore(
      */
     fun drainDeferred(): List<InboundEvent> {
         if (deferredLive.isEmpty()) return emptyList()
-        val out = if (attached) deferredLive.filter { it.seq > lastSeq } else emptyList()
+        val out = if (attached) {
+            // Everything past the replay base must survive once — including
+            // backlog frames that reached the socket before the attach
+            // continuation resumed. Dedupe by seq because the same entry can
+            // legitimately arrive both as live traffic and in the backlog.
+            val seen = HashSet<Long>()
+            deferredLive.filter { it.seq > replayBaseSeq && seen.add(it.seq) }
+        } else {
+            emptyList()
+        }
         deferredLive.clear()
         return out
     }
@@ -813,6 +850,7 @@ class SessionStore(
             promptJob?.isActive != true && steerJob?.isActive != true
         if (remoteTurn) openTurnGate() else turnEnded = true
         refreshRunning()
+        if (!_ui.value.running && canDrain()) drainQueue()
         // Replay frames still landing past the response are history — pin the
         // live floor at the cursor so they can't masquerade as a live turn.
         liveSeqFloor = maxOf(liveSeqFloor, lastSeq)
@@ -878,6 +916,7 @@ class SessionStore(
         turnSignalSinceAttach = true
         hubTurnRunning = running
         if (running) {
+            forcedEnd = false
             openTurnGate()
             if (promptJob?.isActive != true && steerJob?.isActive != true) {
                 remoteTurn = true
@@ -1586,15 +1625,64 @@ class SessionStore(
         else -> emptyList()
     }
 
+    private fun base64Bytes(byteCount: Int): Long = ((byteCount.toLong() + 2) / 3) * 4
+
+    /** Exact-enough UTF-8 length after JSON string escaping, without encoding. */
+    private fun jsonTextBytes(text: String): Long {
+        var count = 2L // surrounding quotes
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            count += when (c) {
+                '"', '\\', '\b', '\t', '\n', '\u000C', '\r' -> 2L
+                else -> when {
+                    c.code < 0x20 -> 6L
+                    c.code < 0x80 -> 1L
+                    c.code < 0x800 -> 2L
+                    c.isHighSurrogate() && i + 1 < text.length &&
+                        text[i + 1].isLowSurrogate() -> {
+                        i++
+                        4L
+                    }
+                    else -> 3L
+                }
+            }
+            i++
+        }
+        return count
+    }
+
+    /**
+     * Conservative final-frame estimate: exact Base64 inflation + JSON-escaped
+     * draft text + bounded resource-link duplication, compared with the same
+     * 3.75 MiB cap AcpClient enforces on the serialized frame.
+     */
+    private fun estimatePromptFrameBytes(
+        text: String,
+        attachments: List<ImageAttachment>,
+    ): Long {
+        val images = attachments.sumOf {
+            base64Bytes(it.bytes.size) + 256L + it.mimeType.length
+        }
+        val mentions = BARE_MENTION_TOKEN.findAll(text).count().toLong()
+        return images + jsonTextBytes(text) + mentions * MENTION_FRAME_OVERHEAD_BYTES + 4_096
+    }
+
+    private fun oversizeMessage(bytes: Long): String =
+        "附件太大（${String.format(java.util.Locale.US, "%.1f", bytes / 1_000_000.0)} MB），请减少图片或缩短文字"
+
     fun setDraftAttachments(attachments: List<ImageAttachment>) {
-        // Single enforcement point — keeps what fits under the send cap so
-        // the queue-edit path can't park an over-limit payload either.
+        // Single enforcement point — keeps what fits under the wire cap so
+        // the queue-edit path can't park an over-limit payload either. The
+        // cap applies AFTER Base64 inflation, not to the compressed bytes.
         var sum = 0L
+        val encodedCap = AcpClient.MAX_FRAME_BYTES - ATTACHMENT_RESERVE_BYTES
         val kept = attachments.filter { a ->
-            (sum + a.bytes.size <= MAX_ATTACHMENT_BYTES).also { if (it) sum += a.bytes.size }
+            val encoded = base64Bytes(a.bytes.size)
+            (sum + encoded <= encodedCap).also { if (it) sum += encoded }
         }
         if (kept.size < attachments.size) {
-            append(Kind.Error, "图片合计超过 3MB，超出的未添加")
+            append(Kind.Error, "图片合计超过发送上限，超出的未添加")
         }
         _draftAttachments.value = kept
     }
@@ -1631,16 +1719,18 @@ class SessionStore(
                 return true
             }
         }
-        val total = attachments.sumOf { it.bytes.size.toLong() }
-        if (total > MAX_ATTACHMENT_BYTES) {
-            append(Kind.Error, "图片合计超过 3MB，未发送")
-            return false
-        }
         val merged = mergedWithCitation(trimmed, citation)
         // A citation whose quote was blanked merges to nothing — don't
         // ship an empty prompt; the draft keeps its state so the user
         // can fix the quote or drop the chip.
         if (merged.isBlank() && attachments.isEmpty()) return false
+        val estimated = estimatePromptFrameBytes(merged, attachments)
+        if (estimated > AcpClient.MAX_FRAME_BYTES) {
+            // Rejected before the echo/citation is consumed: the composer
+            // keeps text + images so the user can trim and retry.
+            append(Kind.Error, oversizeMessage(estimated))
+            return false
+        }
         if (mergeCitation) _draftCitation.value = null
         if (_ui.value.running || promptJob?.isActive == true) {
             // Queued prompts carry the attachments themselves — the bytes go
@@ -1709,15 +1799,28 @@ class SessionStore(
                 return
             }
         }
+        // The menu item can outlive the turn it was opened for: without a
+        // running turn this is an ordinary send, never a steered interrupt.
+        if (!_ui.value.running) {
+            send(text, _draftAttachments.value)
+            return
+        }
         val merged = mergedWithCitation(trimmed, _draftCitation.value).trimEnd()
         // Blank text + a blanked quote = nothing to steer; keep the draft.
         if (merged.isBlank()) return
+        val estimated = estimatePromptFrameBytes(merged, emptyList())
+        if (estimated > AcpClient.MAX_FRAME_BYTES) {
+            append(Kind.Error, oversizeMessage(estimated))
+            return
+        }
         _draftCitation.value = null
         steerMerged(merged)
     }
 
     /** Send an already-merged steer — a queued item's text carries its own quote block. */
     private fun steerMerged(merged: String) {
+        endCurrentTurnSegment()
+        forcedEnd = false
         append(Kind.User, merged, steered = true)
         promptAcked = true // the turn is live; a steer failure isn't a lost echo
         // Same LAZY start as launchPrompt — the job must be steerJob before
@@ -1730,10 +1833,11 @@ class SessionStore(
             try {
                 // Same block assembly as send — @-mentions steer as
                 // resource_links, not literal tokens.
-                client.promptBlocks(
-                    sessionId,
-                    buildBlocks(merged, emptyList()),
-                ).let { reportStopReason(it.stopReason) }
+                val blocks = withContext(promptEncodingDispatcher) {
+                    buildBlocks(merged, emptyList())
+                }
+                client.promptBlocks(sessionId, blocks)
+                    .let { reportStopReason(it.stopReason) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1751,7 +1855,7 @@ class SessionStore(
                 }
                 // Under the hub's turn signal a peer prompt may outlive our
                 // job — carry its state forward instead of going dark.
-                if (turnSignalSeen) {
+                if (turnSignalSeen && !forcedEnd) {
                     remoteTurn = hubTurnRunning && promptJob?.isActive != true
                 }
                 // Same self-exclusion as launchPrompt's finally.
@@ -1848,6 +1952,12 @@ class SessionStore(
         // its chip belongs to the edit session, not the stashed draft.
         val text = mergedWithCitation(_draft.value.trimEnd(), _draftCitation.value)
         val attachments = _draftAttachments.value
+        val estimated = estimatePromptFrameBytes(text, attachments)
+        if (estimated > AcpClient.MAX_FRAME_BYTES) {
+            // Stay in edit mode with the user's text/images intact.
+            append(Kind.Error, oversizeMessage(estimated))
+            return
+        }
         var stillQueued = true
         _queuedPrompts.update { q ->
             val i = q.indexOfFirst { it.id == id }
@@ -1945,7 +2055,7 @@ class SessionStore(
         attachments: List<ImageAttachment>,
         steered: Boolean = false,
     ) {
-        val blocks = buildBlocks(text, attachments)
+        forcedEnd = false
         // The echo keeps the raw text — UserBubble renders the "[N 张图片]"
         // suffix — so UserChunk dedup matches and resend() replays verbatim.
         val userItem = append(
@@ -1962,6 +2072,11 @@ class SessionStore(
             val epoch = turnEpoch
             refreshRunning()
             try {
+                // Multi-megabyte Base64 belongs off Main; queue drains and
+                // steers ride this same coroutine path.
+                val blocks = withContext(promptEncodingDispatcher) {
+                    buildBlocks(text, attachments)
+                }
                 val result = client.promptBlocks(sessionId, blocks)
                 onSessionReady?.invoke(sessionId, cwd)
                 reportStopReason(result.stopReason)
@@ -1994,7 +2109,7 @@ class SessionStore(
                 if (turnEpoch == epoch) turnEnded = true
                 // Under the hub's turn signal a peer prompt may outlive our
                 // job — carry its state forward instead of going dark.
-                if (turnSignalSeen) {
+                if (turnSignalSeen && !forcedEnd) {
                     remoteTurn = hubTurnRunning && steerJob?.isActive != true
                 }
                 // A job is still isActive inside its own finally — left in
@@ -2227,19 +2342,28 @@ class SessionStore(
 
     fun cancelTurn() {
         runCatching { client.cancel(sessionId) }
+        _ui.update { it.copy(cancelling = true) }
         // Watchdog: if the agent never answers session/cancel, the prompt
-        // request would hang and `running` would stay true forever.
+        // request would hang and `running` would stay true forever. Steer
+        // jobs need the same protection — they don't ride promptJob.
         // Idempotent — composer, capsule and elicitation stops all land
-        // here; a second tap while one watchdog is armed must not arm a
-        // twin (both would append 本轮已强制结束).
-        val job = promptJob ?: return
+        // here; a second tap while one watchdog is armed must not arm a twin.
+        val job = promptJob ?: steerJob ?: run {
+            _ui.update { it.copy(cancelling = false) }
+            return
+        }
         if (cancelWatch?.isActive == true && watchedJob === job) return
         watchedJob = job
         cancelWatch = scope.launch {
             delay(CANCEL_WATCHDOG_MS)
-            if (promptJob === job && job.isActive) {
+            val stillCurrent = promptJob === job || steerJob === job
+            if (stillCurrent && job.isActive) {
+                forcedEnd = true
+                remoteTurn = false
+                hubTurnRunning = false
+                _ui.update { it.copy(cancelling = false) }
                 job.cancel()
-                append(Kind.System, "本轮已强制结束")
+                append(Kind.System, "已强制结束本轮，等待 Devin 确认")
             }
         }
     }
@@ -2662,7 +2786,7 @@ class SessionStore(
             if (reply.lines.isNotEmpty()) {
                 // choice.await() resumed on the client dispatcher — hop
                 // onto the store scope before touching the transcript.
-                withContext(scope.coroutineContext) {
+                withContext(scope.coroutineContext.minusKey(Job)) {
                     append(
                         Kind.Answered,
                         text = if (reply.lines.size == 1) {
@@ -2820,12 +2944,12 @@ class SessionStore(
         // must read the same whichever surface answered it (A7.6 review).
         if (reply == null) {
             entry.req?.respond(secretResult("decline", entry.pending, null))
-            withContext(scope.coroutineContext) {
+            withContext(scope.coroutineContext.minusKey(Job)) {
                 append(Kind.Answered, "已拒绝提供密钥 ${entry.pending.label}")
             }
         } else {
             entry.req?.respond(secretResult("save", entry.pending, reply.value))
-            withContext(scope.coroutineContext) {
+            withContext(scope.coroutineContext.minusKey(Job)) {
                 append(Kind.Answered, "已发送密钥 ${entry.pending.label}")
             }
         }
@@ -2863,7 +2987,7 @@ class SessionStore(
                 synchronized(requestLock) { openSecrets.remove(requestId, entry) }
                 if (entry.resolvedByPeer) return@launch
                 if (reply == null) {
-                    withContext(scope.coroutineContext) {
+                    withContext(scope.coroutineContext.minusKey(Job)) {
                         append(Kind.Answered, "已拒绝提供密钥 ${pending.label}")
                     }
                     return@launch
@@ -2878,7 +3002,7 @@ class SessionStore(
                         shellId = pending.shellId,
                         sensitive = pending.sensitive,
                     )
-                    withContext(scope.coroutineContext) {
+                    withContext(scope.coroutineContext.minusKey(Job)) {
                         append(Kind.Answered, "已发送密钥 ${pending.label}")
                     }
                 } catch (e: CancellationException) {
@@ -3350,9 +3474,29 @@ class SessionStore(
     private inline fun mutateMessages(transform: (List<ChatItem>) -> List<ChatItem>) {
         val s = staged
         if (s != null) {
-            staged = transform(s).toMutableList()
+            val out = transform(s)
+            // Kotlin's list operators already produce ArrayLists; keeping that
+            // allocation avoids copying it a second time for every replayed
+            // frame. Fall back for genuinely immutable results.
+            @Suppress("UNCHECKED_CAST")
+            staged = out as? MutableList<ChatItem> ?: out.toMutableList()
         } else {
             _messages.update(transform)
+        }
+    }
+
+    /**
+     * Hot-path mutation: replay frames edit the staged ArrayList in place;
+     * the published live transcript still gets a fresh immutable snapshot.
+     */
+    private inline fun mutateMessagesInPlace(transform: (MutableList<ChatItem>) -> Unit) {
+        val s = staged
+        if (s != null) {
+            transform(s)
+        } else {
+            _messages.update { list ->
+                list.toMutableList().also(transform)
+            }
         }
     }
 
@@ -3361,7 +3505,15 @@ class SessionStore(
             steerJob?.isActive == true
         val was = _ui.value.running
         if (running == was) return
-        if (!running) {
+        if (running) {
+            // A steer adds another user segment without an idle edge — this
+            // start therefore remains the whole turn's start, not the newest
+            // segment's. Recompute only on a genuine idle→running edge.
+            val lastUserId = currentMessages.lastOrNull { it.kind == Kind.User }?.id
+            activeTurnStartMs = lastUserId
+                ?.let { _turnTimes.value[it]?.start }
+                ?: System.currentTimeMillis()
+        } else {
             // Falling edge: stamp the end time on the latest user's turn.
             val now = System.currentTimeMillis()
             val lastUserId = currentMessages.lastOrNull { it.kind == Kind.User }?.id
@@ -3371,12 +3523,22 @@ class SessionStore(
                         ?.let { map + (lastUserId to it.copy(end = now)) } ?: map
                 }
             }
+            activeTurnStartMs = 0L
         }
-        _ui.update { it.copy(running = running) }
+        _ui.update {
+            // The cancel button re-arms on the real falling edge, before the
+            // next queued prompt makes running true again in the same frame.
+            if (running) {
+                it.copy(running = true, activeTurnStartMs = activeTurnStartMs)
+            } else {
+                it.copy(running = false, cancelling = false, activeTurnStartMs = 0)
+            }
+        }
         // The turn that just ended may have been a REMOTE one — there's no
         // local promptJob whose finally would release the queue. Drain on
-        // every falling edge or those prompts stall out of order.
-        if (!running) drainQueue()
+        // every falling edge or those prompts stall out of order — but never
+        // onto a dead socket, where each send would be marked undelivered.
+        if (!running && canDrain()) drainQueue()
     }
 
     private fun compactionText(status: String?): String {
@@ -3434,24 +3596,25 @@ class SessionStore(
         if (streamBuf.isEmpty()) return
         val chunk = streamBuf.toString()
         streamBuf.setLength(0)
-        mutateMessages { list ->
+        mutateMessagesInPlace { list ->
             val last = list.lastOrNull()
             if (last != null && last.id == streamingId && last.kind == kind) {
-                list.dropLast(1) + last.copy(text = last.text + chunk)
+                list[list.lastIndex] = last.copy(text = last.text + chunk)
             } else {
                 // Non-live chunks are attach/load replay — the item must
                 // never run the fresh-entry animation (U5.2).
                 val item = ChatItem(nextItemId++, kind, chunk, isReplay = !streamLive)
                 streamingId = item.id
                 if (kind == Kind.User && streamLive) noteTurnStart(item.id)
-                capMessages(list + item)
+                list.add(item)
+                capMessagesInPlace(list)
             }
         }
     }
 
     /** Cap the transcript at [MAX_MESSAGES], keeping the first [KEEP_HEAD] items. */
     private fun capMessages(list: List<ChatItem>): List<ChatItem> {
-        if (list.size <= MAX_MESSAGES) return list
+        if (list.size <= MAX_MESSAGES + CAP_BATCH) return list
         val head = list.take(KEEP_HEAD)
         val capped = head + list.drop(KEEP_HEAD).drop(list.size - MAX_MESSAGES)
         // Turn timings keyed on evicted items would leak for the store's
@@ -3461,8 +3624,26 @@ class SessionStore(
         return capped
     }
 
+    /** Batch-cap an already mutable transcript without another full copy. */
+    private fun capMessagesInPlace(list: MutableList<ChatItem>) {
+        if (list.size <= MAX_MESSAGES + CAP_BATCH) return
+        val capped = capMessages(list)
+        list.clear()
+        list.addAll(capped)
+    }
+
     private fun noteTurnStart(itemId: Long) {
         _turnTimes.update { it + (itemId to TurnTiming(System.currentTimeMillis(), null)) }
+    }
+
+    /** A steer ends the previous user segment even though the whole turn continues. */
+    private fun endCurrentTurnSegment() {
+        val now = System.currentTimeMillis()
+        val lastUserId = currentMessages.lastOrNull { it.kind == Kind.User }?.id ?: return
+        _turnTimes.update { map ->
+            map[lastUserId]?.takeIf { it.end == null }
+                ?.let { map + (lastUserId to it.copy(end = now)) } ?: map
+        }
     }
 
     fun append(
@@ -3491,7 +3672,10 @@ class SessionStore(
         // A Kind.User here is always a live local echo (replayed user text
         // arrives through the streaming path, gated by streamLive).
         if (kind == Kind.User) noteTurnStart(item.id)
-        mutateMessages { capMessages(it + item) }
+        mutateMessagesInPlace { list ->
+            list.add(item)
+            capMessagesInPlace(list)
+        }
         return item
     }
 

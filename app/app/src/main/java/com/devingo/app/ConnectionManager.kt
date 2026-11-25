@@ -69,6 +69,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -245,6 +247,46 @@ class ConnectionManager private constructor(private val app: Application) {
         pendingCount = pendingCount,
         collapseFinishedFor = collapseFinishedFor,
     )
+
+    private var liveActivityPipelineJob: Job? = null
+
+    /**
+     * Application-scoped owner of the persistent notification's update chain.
+     * The service survives Activity destruction, so this must not collect in
+     * composition; repeated service restarts are idempotent.
+     */
+    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    internal fun startLiveActivityPipeline() {
+        if (liveActivityPipelineJob?.isActive == true) return
+        val prefs = Prefs(app)
+        liveActivityPipelineJob = scope.launch {
+            combine(
+                sessionStatuses,
+                conn,
+                pendingApprovals,
+                prefs.settingsVersion,
+            ) { _, conn, pendingCount, _ -> conn to pendingCount }
+                .map { (conn, pendingCount) ->
+                    if ((conn.connected || conn.reconnecting) && prefs.keepAlive) {
+                        val collapseFor =
+                            if (AppVisibility.isForeground && AppVisibility.chatVisible) {
+                                AppVisibility.chatSessionId
+                            } else {
+                                null
+                            }
+                        activitySnapshot(collapseFor, pendingCount)
+                            .withPromote(prefs.liveUpdates)
+                    } else {
+                        null
+                    }
+                }
+                .flowOn(Dispatchers.Default)
+                .filterNotNull()
+                .distinctUntilChanged()
+                .debounce(300)
+                .collect { snapshot -> SessionService.update(app, snapshot) }
+        }
+    }
 
     /** Heads-up events for sessions other than the one on screen. */
     private val _alerts = MutableSharedFlow<SessionAlert>(extraBufferCapacity = 8)
