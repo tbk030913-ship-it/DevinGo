@@ -71,13 +71,13 @@ var curMode = "accept-edits"
 var curModel = "swe-2-high"
 
 var modeChoices = []any{
-	rpc{"id": "accept-edits", "name": "Accept Edits"},
-	rpc{"id": "plan", "name": "Plan"},
-	rpc{"id": "ask", "name": "Ask"},
+	rpc{"id": "accept-edits", "value": "accept-edits", "name": "Accept Edits"},
+	rpc{"id": "plan", "value": "plan", "name": "Plan"},
+	rpc{"id": "ask", "value": "ask", "name": "Ask"},
 }
 var modelChoices = []any{
-	rpc{"id": "swe-2-high", "name": "SWE-2 High"},
-	rpc{"id": "adaptive", "name": "Adaptive"},
+	rpc{"id": "swe-2-high", "value": "swe-2-high", "modelId": "swe-2-high", "name": "SWE-2 High"},
+	rpc{"id": "adaptive", "value": "adaptive", "modelId": "adaptive", "name": "Adaptive"},
 }
 
 func send(m rpc) {
