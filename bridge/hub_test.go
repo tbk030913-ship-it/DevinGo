@@ -1827,6 +1827,78 @@ func TestLoadResetJournalEpoch(t *testing.T) {
 	}
 }
 
+// Reset recovery may need devin's whole-transcript replay when the journal's
+// fresh epoch outgrew the ring. That recovery replay is local repair, not a
+// new canonical history: recoveryOnly keeps the original epoch and rolls the
+// replay body out of the journal on success.
+func TestRecoveryOnlyLoadDoesNotResetJournalEpoch(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	epochBefore := s.epoch
+	epochStartBefore := s.epochStart
+	nextSeqBefore := s.nextSeq
+	bridgeHub.mu.Unlock()
+
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid,
+		"cwd":       "C:/proj",
+		"_meta":     rpcMsg{"devingo/recoveryOnly": true},
+	})
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("recoveryOnly load failed: %v", resp["error"])
+	}
+
+	bridgeHub.mu.Lock()
+	s = bridgeHub.sessions[sid]
+	var originalChunks, replayCopies int
+	var replayFrames []string
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), "chunk-1") {
+			originalChunks++
+		}
+		if strings.Contains(string(e.frame), "replay-1") {
+			replayCopies++
+			replayFrames = append(replayFrames,
+				fmt.Sprintf("seq=%d kind=%c %s", e.seq, e.kind, e.frame))
+		}
+	}
+	epoch, epochStart := s.epoch, s.epochStart
+	bridgeHub.mu.Unlock()
+
+	if epoch != epochBefore || epochStart != epochStartBefore {
+		t.Fatalf("recovery load changed epoch (%d,%d) -> (%d,%d)",
+			epochBefore, epochStartBefore, epoch, epochStart)
+	}
+	if originalChunks == 0 {
+		t.Fatal("recovery load discarded the canonical pre-load journal")
+	}
+	if replayCopies != 0 {
+		t.Fatalf("recovery replay body journaled %d copies (load started at nextSeq %d); want rolled back: %v",
+			replayCopies, nextSeqBefore, replayFrames)
+	}
+
+	// Because no reset epoch was minted, the canonical journal remains directly
+	// attachable from zero after recovery.
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	att := mustAttachResult(t, b, 1)
+	if att["needLoad"] == true {
+		t.Fatalf("journal still needs load after recoveryOnly success: %v", att)
+	}
+}
+
 // A failed re-load must not strand the session on the optimistic empty
 // epoch: the pre-reset journal, byte accounting and epoch roll back before
 // the failure itself is journaled. nextSeq deliberately does NOT rewind —
@@ -2059,6 +2131,45 @@ func TestFailedLoadRollbackPreservesPermissionResolution(t *testing.T) {
 	}
 	if seenReq < 0 || seenResolved < 0 || seenResolved < seenReq {
 		t.Fatalf("attach replay permission order = %v, want request then resolution", order)
+	}
+}
+
+// A failed/recovery load merges two independently-capped rings. The merge
+// must re-enforce the same logical cap instead of letting rollback exceed it.
+func TestLoadRollbackMergeReenforcesJournalCap(t *testing.T) {
+	frame := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{}}`)
+	s := &Session{id: "cap", journal: make([]journalEntry, 0, journalMaxEntries+1)}
+	for i := 0; i < journalMaxEntries; i++ {
+		s.journal = append(s.journal, journalEntry{
+			seq: uint64(i + 1), kind: jNotif, frame: frame,
+		})
+		s.jBytes += len(frame)
+	}
+	snap := &journalSnapshot{
+		journal: append([]journalEntry(nil), s.journal...),
+		jBytes:  s.jBytes, nextSeq: uint64(journalMaxEntries + 1),
+		epoch: 3, epochStart: 1,
+	}
+
+	// During the transaction only one canonical client response survives the
+	// rollback filter. It is enough to push the merged ring one past the cap.
+	kept := journalEntry{seq: snap.nextSeq, kind: jResp, frame: json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{}}`)}
+	s.journal = []journalEntry{kept}
+	s.jBytes = len(kept.frame)
+	s.nextSeq = snap.nextSeq + 1
+	s.loadSnapshot = snap
+
+	if s.finishLoadResetLocked(false) {
+		t.Fatal("rollback reported a committed reset")
+	}
+	if len(s.journal) != journalMaxEntries {
+		t.Fatalf("merged journal len = %d, want re-capped %d", len(s.journal), journalMaxEntries)
+	}
+	if s.journal[0].seq != 2 {
+		t.Fatalf("oldest merged seq = %d, want 2 after one eviction", s.journal[0].seq)
+	}
+	if s.journal[len(s.journal)-1].seq != kept.seq {
+		t.Fatalf("load-window response was not preserved at the tail")
 	}
 }
 

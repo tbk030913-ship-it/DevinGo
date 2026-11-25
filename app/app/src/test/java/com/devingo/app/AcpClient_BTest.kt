@@ -4,8 +4,10 @@ import com.devingo.app.acp.AcpClient
 import com.devingo.app.acp.AcpEvent
 import com.devingo.app.acp.AcpException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -57,10 +59,12 @@ class AcpClient_BTest {
     }
 
     @Test
-    fun `eventless journaled frames seed their seq`() {
+    fun `eventless journaled frames emit ordered seq markers`() = runTest {
         val client = AcpClient()
-        val seeded = mutableListOf<Pair<String, Long>>()
-        client.seqTracker = { sid, seq -> seeded += sid to seq }
+        val events = mutableListOf<com.devingo.app.acp.InboundEvent>()
+        val collect = launch {
+            client.events.take(2).collect { events += it }
+        }
         try {
             fun unknown(seq: Long) = """
                 {"jsonrpc":"2.0","method":"unknown/eventless","_seq":$seq,
@@ -69,9 +73,13 @@ class AcpClient_BTest {
 
             client.dispatch(unknown(2))
             client.dispatch(unknown(3))
+            collect.join()
 
-            assertEquals(listOf("s" to 2L, "s" to 3L), seeded)
+            assertEquals(listOf(2L, 3L), events.map { it.seq })
+            assertTrue(events.all { it.event is AcpEvent.JournalSeq })
+            assertEquals(listOf("s", "s"), events.map { it.sessionId })
         } finally {
+            collect.cancel()
             client.shutdown()
         }
     }
@@ -103,11 +111,13 @@ class AcpClient_BTest {
     }
 
     @Test
-    fun `late response to timed out session request still accounts for seq`() = runTest {
+    fun `late response to timed out session request emits one ordered seq marker`() = runTest {
         val client = AcpClient()
         installSocket(client)
-        val seeded = mutableListOf<Pair<String, Long>>()
-        client.seqTracker = { sid, seq -> seeded += sid to seq }
+        val events = mutableListOf<com.devingo.app.acp.InboundEvent>()
+        val collect = launch {
+            client.events.take(1).collect { events += it }
+        }
         try {
             try {
                 client.request(
@@ -124,11 +134,43 @@ class AcpClient_BTest {
             // response shape that used to fall out of sequence accounting.
             client.dispatch("""{"jsonrpc":"2.0","id":1,"result":{},"_seq":7}""")
             client.dispatch("""{"jsonrpc":"2.0","id":1,"result":{},"_seq":7}""")
+            collect.join()
 
             // The tombstone is one-shot: a retransmitted late response cannot
             // consume the same journal sequence twice.
-            assertEquals(listOf("s" to 7L), seeded)
+            assertEquals(1, events.size)
+            assertEquals("s", events[0].sessionId)
+            assertEquals(7L, events[0].seq)
+            assertTrue(events[0].event is AcpEvent.JournalSeq)
         } finally {
+            collect.cancel()
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `attach response emits its ordered boundary before completing`() = runTest {
+        val client = AcpClient()
+        installSocket(client)
+        val events = mutableListOf<com.devingo.app.acp.InboundEvent>()
+        val collect = launch {
+            client.events.take(1).collect { events += it }
+        }
+        try {
+            val call = async { client.attach("s", 0, boundaryToken = 99) }
+            advanceUntilIdle()
+            client.dispatch("""
+                {"jsonrpc":"2.0","id":1,
+                 "result":{"sessionId":"s","needLoad":false,"running":false,"lastSeq":0}}
+            """.trimIndent())
+
+            val result = call.await()
+            collect.join()
+            assertEquals("s", result.sessionId)
+            assertEquals(AcpEvent.AttachResponseBoundary(99), events.single().event)
+            assertEquals("s", events.single().sessionId)
+        } finally {
+            collect.cancel()
             client.shutdown()
         }
     }

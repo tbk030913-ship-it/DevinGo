@@ -32,6 +32,9 @@ class Queue_BTest {
             store.beginReplay()
             store.markAttached(AttachResult(sessionId = store.sessionId, running = false, lastSeq = 1))
             store.endReplay()
+            // lastSeq=1 means one backlog entry must arrive; a silent seq-only
+            // frame is enough to prove coverage and keep the attach alive.
+            store.noteSeq(1)
             advanceUntilIdle()
             assertEquals(1, client.promptCount)
             assertEquals(listOf("second"), store.queuedPrompts.value.map { it.text })

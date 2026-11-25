@@ -212,9 +212,9 @@ class SessionStore(
     }
 
     /**
-     * Highest `_seq` observed on a journaled frame for this session.
-     * `seedSeq` runs on OkHttp's dispatch thread while `noteSeq` runs on
-     * Main — @Volatile alone wouldn't make the read-modify-write atomic.
+     * Highest `_seq` observed on a journaled frame for this session. Updates
+     * are serialized by [seqLock]; the atomic remains because UI/open paths
+     * read the cursor off the store scope.
      */
     private val seqCursor = java.util.concurrent.atomic.AtomicLong(0)
     val lastSeq: Long get() = seqCursor.get()
@@ -230,6 +230,12 @@ class SessionStore(
 
     /** Serializes attach replays — a resync reattach and a manual re-open must not interleave. */
     internal val attachMutex = Mutex()
+
+    /**
+     * Called after the backlog watchdog discards an incomplete staged replay.
+     * ConnectionManager installs the retry hook; tests may observe it directly.
+     */
+    internal var onReplayAborted: (() -> Unit)? = null
 
     /** `_seq`s at or below this are attach-replay history, not live traffic. */
     @Volatile private var liveSeqFloor: Long = 0
@@ -596,12 +602,11 @@ class SessionStore(
     private val consumedSeqs = java.util.concurrent.ConcurrentSkipListSet<Long>()
 
     /**
-     * Serializes seqCursor read-modify-write against [consumedSeqs] —
-     * [noteSeq] runs on the Main demux while [seedSeq] runs on OkHttp's
-     * dispatch thread, and a remove-then-advance split across them could
-     * overshoot the cursor by one. The coarse rewinds
-     * (`seqCursor.set(replayBaseSeq)`/`set(cachedSeq)`) deliberately stay
-     * outside: parked seqs above a rewound cursor just drain later.
+     * Serializes seqCursor read-modify-write against [consumedSeqs]. Seq
+     * accounting now arrives through the ordered demux, but watchdog/failure
+     * rewinds can still race that read-remove-advance sequence; the coarse
+     * rewinds themselves must hold the same lock when they also clear parked
+     * seqs, or stale entries could carry coverage into a retried replay.
      */
     private val seqLock = Any()
 
@@ -628,12 +633,11 @@ class SessionStore(
 
     /**
      * The staged copy commits once a frame at/past the backlog end lands.
-     * The commit hops onto [scope]: agent requests arrive on AcpClient's
-     * Default scope, and [commitStaged]'s read-clear-write on `staged` is
-     * not atomic — off-scope it can interleave with [mutateMessages] and
-     * resurrect a ghost staged copy. The posted commit re-checks
-     * [stagedUntilSeq] so one queued across a new replay can't commit the
-     * fresh staged copy early.
+     * The commit hops onto [scope] because [commitStaged]'s read-clear-write
+     * on `staged` is not atomic — off-scope it can interleave with
+     * [mutateMessages] and resurrect a ghost staged copy. The posted commit
+     * re-checks [stagedUntilSeq] so one queued across a new replay can't
+     * commit the fresh staged copy early.
      */
     private fun commitIfCaughtUp(seq: Long) {
         val until = stagedUntilSeq
@@ -661,22 +665,47 @@ class SessionStore(
     }
 
     /**
-     * Backlog coverage should end within a handful of seconds; a straggler
-     * that never lands must not freeze the transcript on the pre-replay
-     * copy — commit whatever staged by then.
+     * Backlog coverage should end within a handful of seconds. Committing a
+     * partial replacement would falsely prove the reset re-read complete, so
+     * a timeout is an aborted attach: discard the partial stage, rewind the
+     * cursor and let ConnectionManager re-attach rather than losing the tail.
      */
     private fun armStagedWatchdog() {
         stagedJob?.cancel()
         stagedJob = scope.launch {
             delay(STAGED_WATCHDOG_MS)
-            commitStaged()
+            abortStagedReplay()
         }
     }
 
+    /** Discard an incomplete staged attach replay and report it for retry. */
+    private fun abortStagedReplay() {
+        if (staged == null) return
+        staged = null
+        stagedUntilSeq = 0
+        attachBacklogEndSeq = 0
+        remapTimingsOnCommit = false
+        stagedIsReplacement = false
+        attachIsReplacement = false
+        stagedJob?.cancel()
+        stagedJob = null
+        replaying = false
+        attachDefer = false
+        attached = false
+        deferredLive.clear()
+        deferredAtAttachResponse = -1
+        backlogEchoSeqs.clear()
+        synchronized(seqLock) {
+            seqCursor.set(replayRewindSeq)
+            consumedSeqs.clear()
+        }
+        onReplayAborted?.invoke()
+    }
+
     /**
-     * A `_seq` learned out-of-band — a journaled response to one of our own
-     * requests, or a seq stashed before the store existed. It must not vault
-     * the cursor: a seq past lastSeq+1 means live frames were withheld (a
+     * A `_seq` stashed before this store existed (the journaled session/new
+     * result). It must not vault the cursor: a seq past lastSeq+1 means live
+     * frames were withheld (a
      * peer client's load window), and skipping ahead would drop the hole
      * forever. The cursor stays at the last consumed frame; the next live
      * frame's gap check re-attaches and the backlog covers the window. The
@@ -708,6 +737,7 @@ class SessionStore(
             // attach continuation are parked in deferredLive rather than already
             // applied; drainDeferred re-routes them after endReplay.
             markResetReplayPending()
+            attachIsReplacement = true
             if (!stagedIsReplacement) {
                 replayBaseSeq = 0
                 prepareFreshReplayStage()
@@ -732,8 +762,8 @@ class SessionStore(
         refreshRunning()
         if (!_ui.value.running && canDrain()) drainQueue()
         // The hub answers attach BEFORE streaming the backlog: keep the
-        // staged copy until the cursor's frames have all landed (or the
-        // watchdog commits what arrived). No backlog → commit right away.
+        // staged copy until the cursor's frames have all landed; the watchdog
+        // treats a missing tail as an aborted attach. No backlog → commit now.
         stagedUntilSeq = result.lastSeq
         attachBacklogEndSeq = result.lastSeq
         if (replayBaseSeq >= result.lastSeq) commitStaged() else armStagedWatchdog()
@@ -773,6 +803,17 @@ class SessionStore(
     private val backlogEchoSeqs = HashSet<DeferredCopyKey>()
     /** High-water seq of the attach backlog being covered; 0 outside attach. */
     private var attachBacklogEndSeq = 0L
+    /** True while the in-flight attach is a whole-history replacement. */
+    private var attachIsReplacement = false
+    /**
+     * Number of deferred frames that had arrived BEFORE the attach response's
+     * ordered wire boundary. In a replacement re-read those are the superseded
+     * backlog/live twins; post-boundary frames are the replacement stream.
+     */
+    private var deferredAtAttachResponse = -1
+    private var nextAttachBoundaryToken = 0L
+    private var attachBoundaryToken = 0L
+    private var attachBoundarySignal: CompletableDeferred<Unit>? = null
 
     /**
      * A committed reset marker was seen but its afterSeq=0 re-read has not
@@ -804,7 +845,12 @@ class SessionStore(
     fun beginReplay(
         replayFromSeq: Long = lastSeq,
         replaceTranscript: Boolean = false,
-    ) {
+    ): Long {
+        val boundaryToken = ++nextAttachBoundaryToken
+        attachBoundaryToken = boundaryToken
+        attachBoundarySignal = CompletableDeferred()
+        deferredAtAttachResponse = -1
+        attachIsReplacement = replaceTranscript
         replaying = true
         attachDefer = true
         attached = false
@@ -825,6 +871,21 @@ class SessionStore(
             stagedIsReplacement = false
         }
         backlogEchoSeqs.clear()
+        return boundaryToken
+    }
+
+    /** Mark the exact wire position of this attach response in the ordered demux. */
+    fun noteAttachResponseBoundary(token: Long) {
+        if (token != attachBoundaryToken) return
+        if (deferredAtAttachResponse < 0) {
+            deferredAtAttachResponse = deferredLive.size
+        }
+        attachBoundarySignal?.complete(Unit)
+    }
+
+    /** Wait until the ordered demux has reached this attach response's wire position. */
+    suspend fun awaitAttachResponseBoundary(token: Long) {
+        if (token == attachBoundaryToken) attachBoundarySignal?.await()
     }
 
     fun endReplay() {
@@ -840,9 +901,14 @@ class SessionStore(
             attachBacklogEndSeq = 0
             remapTimingsOnCommit = false
             stagedIsReplacement = false
+            attachIsReplacement = false
             stagedJob?.cancel()
-            seqCursor.set(replayRewindSeq)
+            synchronized(seqLock) {
+                seqCursor.set(replayRewindSeq)
+                consumedSeqs.clear()
+            }
             backlogEchoSeqs.clear()
+            deferredAtAttachResponse = -1
         }
     }
 
@@ -868,16 +934,22 @@ class SessionStore(
      */
     fun drainDeferred(): List<InboundEvent> {
         if (deferredLive.isEmpty()) return emptyList()
+        val boundaryCount = deferredAtAttachResponse.coerceAtMost(deferredLive.size)
         val out = if (attached) {
             // Everything past the replay base must survive once — including
             // backlog frames that reached the socket before the attach
-            // continuation resumed. Dedupe identical event copies because the
-            // same entry can legitimately arrive both as live traffic and in
-            // the backlog; distinct events sharing a seq must both survive.
+            // continuation resumed. In a replacement re-read, however, frames
+            // before the ordered attach-response boundary belong to the
+            // superseded stream: the replacement backlog re-covers every one
+            // at/below its high-water, so keeping them could complete the
+            // replacement early or interleave stale copies into it.
             val seen = HashSet<DeferredCopyKey>()
-            deferredLive.filter {
-                it.seq > replayBaseSeq && seen.add(DeferredCopyKey(it.seq, it.event))
-            }
+            deferredLive.withIndex().filter { (index, ev) ->
+                val supersededStreamCopy = attachIsReplacement &&
+                    index < boundaryCount && ev.seq <= attachBacklogEndSeq
+                !supersededStreamCopy &&
+                    ev.seq > replayBaseSeq && seen.add(DeferredCopyKey(ev.seq, ev.event))
+            }.map { it.value }
         } else {
             emptyList()
         }
@@ -895,6 +967,7 @@ class SessionStore(
             backlogEchoSeqs.clear()
         }
         deferredLive.clear()
+        deferredAtAttachResponse = -1
         return out
     }
 
@@ -963,6 +1036,10 @@ class SessionStore(
     fun finishLoad(result: SessionNewResult, running: Boolean) {
         remapLoadTimings()
         commitStaged()
+        // A successful session/load replay is itself a whole-transcript
+        // replacement. When it was invoked as reset recovery, that complete
+        // replacement — not a journal epoch reset — is what clears the need.
+        clearResetReplayPending()
         replaying = false
         attached = true
         // Same own-job exclusion as markAttached — the count is hub-side
@@ -1361,7 +1438,10 @@ class SessionStore(
         // reached the staged copy: rewind so the reconnect attach re-covers
         // them, and discard the staged copy (the same rewind re-covers it).
         if (replaying || staged != null) {
-            seqCursor.set(replayRewindSeq)
+            synchronized(seqLock) {
+                seqCursor.set(replayRewindSeq)
+                consumedSeqs.clear()
+            }
             replaying = false
         }
         staged = null
@@ -1369,6 +1449,8 @@ class SessionStore(
         attachBacklogEndSeq = 0
         remapTimingsOnCommit = false
         stagedIsReplacement = false
+        attachIsReplacement = false
+        deferredAtAttachResponse = -1
         backlogEchoSeqs.clear()
         stagedJob?.cancel()
         failInflightTools()

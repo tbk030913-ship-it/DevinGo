@@ -320,9 +320,9 @@ class ConnectionManager private constructor(private val app: Application) {
 
     // ---- internals --------------------------------------------------------
 
-    // stores/seqStash are read on OkHttp's dispatch thread (responses carry
-    // _seq via seqTracker) while the Main-scoped demux mutates them — they
-    // must be concurrent maps.
+    // Session lookup/replacement is coordinated across connection, UI and
+    // lifecycle coroutines; keep the maps concurrency-safe even though the
+    // ordered event demux is the only seq-accounting path.
     private val stores = java.util.concurrent.ConcurrentHashMap<String, SessionStore>()
     private val storeWatchJobs = mutableMapOf<String, Job>()
     private val reattachJobs = mutableMapOf<String, Job>()
@@ -356,13 +356,13 @@ class ConnectionManager private constructor(private val app: Application) {
     private var pendingCwd = ""
     private var defaultCwd = ""
     private var canAuthenticate = false
+    /** `_devingo/hello` capability: session/load can replay without minting a journal epoch. */
+    private var recoveryLoadSupported = false
+
+    private class ResetRecoveryUnavailableException(message: String) : Exception(message)
 
     init {
         client.requestHandler = { req -> routeRequest(req) }
-        client.seqTracker = { sid, seq ->
-            val store = stores[sid]
-            if (store != null) store.seedSeq(seq) else seqStash[sid] = seq
-        }
         scope.launch { client.events.collect { route(it) } }
         // Network recovery/foregrounding cuts the reconnect wait short — a
         // process-lifetime registration, never unregistered (same lifetime
@@ -418,6 +418,7 @@ class ConnectionManager private constructor(private val app: Application) {
                     // drop the negotiated caps; the next initialize
                     // repopulates them.
                     _agentCaps.value = AgentCaps()
+                    recoveryLoadSupported = false
                     _conn.update { it.copy(revertSupported = false) }
                 }
             }
@@ -511,6 +512,8 @@ class ConnectionManager private constructor(private val app: Application) {
                 .onFailure { e -> Log.w(TAG, "_devingo/hello: ${e.message}") }
                 .getOrNull()
                 ?.get("capabilities") as? JsonObject
+            recoveryLoadSupported =
+                (helloCaps?.get("recoveryLoad") as? JsonPrimitive)?.booleanOrNull == true
             // socketLive flips only once the handshake is done — a cancel
             // mid-handshake must not leave a believed-live half-init socket.
             socketLive = true
@@ -743,18 +746,32 @@ class ConnectionManager private constructor(private val app: Application) {
     ) {
         store.attachMutex.withLock {
             val afterSeq = replayFromSeq ?: store.lastSeq
-            store.beginReplay(afterSeq, replaceTranscript)
+            val boundaryToken = store.beginReplay(afterSeq, replaceTranscript)
             try {
-                val r = client.attach(store.sessionId, afterSeq, store.cwd)
+                val r = client.attach(
+                    store.sessionId, afterSeq, store.cwd,
+                    boundaryToken = boundaryToken,
+                )
+                // The response continuation can overtake frames that the bridge
+                // wrote after it. Wait for the client-side ordered boundary so
+                // deferred frames are split exactly at the response's wire
+                // position before endReplay/drainDeferred runs.
+                store.awaitAttachResponseBoundary(boundaryToken)
                 if (r.needLoad) {
-                    // A reset-aware re-read must never trigger another
+                    // A reset-aware re-read must never trigger an ordinary
                     // session/load: that would reset the bridge journal yet
-                    // again and manufacture the next epoch. Keep the old
-                    // transcript and report failure instead.
+                    // again and manufacture the next epoch. A capable bridge
+                    // can stream devin's replay in recoveryOnly mode instead.
                     if (!allowLoadFallback) {
-                        throw AcpException("bridge 无法回放重置后的会话历史")
+                        if (!recoveryLoadSupported) {
+                            throw ResetRecoveryUnavailableException(
+                                "bridge 无法完整回放重置后的会话历史，且不支持免重置恢复加载",
+                            )
+                        }
+                        loadInto(store, r.running, recoveryOnly = true)
+                    } else {
+                        loadInto(store, r.running)
                     }
-                    loadInto(store, r.running)
                 } else {
                     store.markAttached(r)
                 }
@@ -799,7 +816,11 @@ class ConnectionManager private constructor(private val app: Application) {
     /** `session/load` replay (journal no longer reaches back far enough).
      *  [running] is the attach result's turn state — the load response
      *  itself doesn't carry it. */
-    private suspend fun loadInto(store: SessionStore, running: Boolean) {
+    private suspend fun loadInto(
+        store: SessionStore,
+        running: Boolean,
+        recoveryOnly: Boolean = false,
+    ) {
         store.beginLoad()
         // Re-declare the session's spawn profile (W8.3): a hub-unknown sid
         // (idle evict, bridge restart) would otherwise silently land on the
@@ -812,6 +833,7 @@ class ConnectionManager private constructor(private val app: Application) {
             store.sessionId, store.cwd,
             agentType = profile,
             refusalFallback = prefs.refusalFallbackModel,
+            recoveryOnly = recoveryOnly,
         )
         store.finishLoad(r, running)
     }
@@ -884,6 +906,13 @@ class ConnectionManager private constructor(private val app: Application) {
                 !caps.metaNegotiated || caps.userShellCommand
             },
         )
+        store.onReplayAborted = {
+            val current = storeFor(sessionId)
+            if (current === store) {
+                Log.w(TAG, "attach backlog incomplete for $sessionId; re-attaching")
+                if (current.resetReplayPending) reattachReset(current) else reattach(current)
+            }
+        }
         // U7: show the last cached transcript right away — the attach replay
         // aligns it with the hub behind the staged commit.
         cache.load(sessionId)
@@ -966,6 +995,12 @@ class ConnectionManager private constructor(private val app: Application) {
     /** Re-attach to repair a journal gap or a non-reset session_resync hint. */
     private fun reattach(store: SessionStore) {
         if (!socketLive) return // the reconnect loop re-attaches everything
+        // A replacement re-read supersedes every incremental repair; never
+        // run the two shapes in parallel behind the store's attach mutex.
+        if (store.resetReplayPending || resetReattachJobs[store.sessionId]?.isActive == true) {
+            reattachReset(store)
+            return
+        }
         if (reattachJobs[store.sessionId]?.isActive == true) return
         reattachJobs[store.sessionId] = scope.launch {
             try {
@@ -1015,6 +1050,12 @@ class ConnectionManager private constructor(private val app: Application) {
                         if (!socketLive || stores[store.sessionId] !== store ||
                             !store.resetReplayPending
                         ) {
+                            return@launch
+                        }
+                        if (e is ResetRecoveryUnavailableException) {
+                            val msg = "会话重置恢复失败: ${e.message}"
+                            Log.w(TAG, msg)
+                            store.append(Kind.Error, msg, transport = true)
                             return@launch
                         }
                         failures++
@@ -1740,9 +1781,20 @@ class ConnectionManager private constructor(private val app: Application) {
         // a scoped frame for a session we don't host is dropped, never
         // leaked into the transcript on screen.
         val store = if (ev.sessionId != null) {
-            stores[ev.sessionId] ?: return
+            stores[ev.sessionId] ?: run {
+                // session/new's journaled result can reach the ordered demux
+                // before its store exists; keep only that accounting marker.
+                if (ev.event is AcpEvent.JournalSeq && ev.seq > 0) {
+                    seqStash.merge(ev.sessionId, ev.seq) { old, new -> maxOf(old, new) }
+                }
+                return
+            }
         } else {
             _currentStore.value ?: return
+        }
+        if (ev.event is AcpEvent.AttachResponseBoundary) {
+            store.noteAttachResponseBoundary(ev.event.token)
+            return
         }
         // Two checks before consuming — both skipped for session_deleted:
         // a deleted session can't be re-attached, so its tombstone must be
@@ -1802,6 +1854,10 @@ class ConnectionManager private constructor(private val app: Application) {
                 if (store.isLive(ev.seq)) requestTranscriptReload(store)
             is AcpEvent.SessionDeleted -> dropStore(store.sessionId, gone = true)
             is AcpEvent.PermissionResolved -> store.resolvePeerRequest(e.requestId)
+            // Seq-only accounting was consumed by noteSeq above; there is no
+            // transcript event for the store to apply.
+            is AcpEvent.JournalSeq -> Unit
+            is AcpEvent.AttachResponseBoundary -> Unit // handled before deferral
             else -> {
                 store.onEvent(e, ev.seq)
                 // Replay backlog is history — only live frames light unread.

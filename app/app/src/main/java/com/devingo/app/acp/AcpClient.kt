@@ -151,6 +151,20 @@ interface AcpEvent {
         val stopReason: String?,
     ) : AcpEvent
     /**
+     * Ordered accounting marker for a journaled frame that surfaced no
+     * transcript/control event of its own (silent `_devingo/event` copies,
+     * responses to client requests, agent requests held open for an answer,
+     * unknown or info-only notifications). Its [InboundEvent.seq] participates
+     * in cursor/backlog coverage in the same demux order as every other frame.
+     */
+    data object JournalSeq : AcpEvent
+    /**
+     * Client-side ordered boundary marking the wire position of an
+     * `_devingo/attach` response. [token] ties it to one attach attempt so a
+     * late response from a superseded attempt cannot delimit the new one.
+     */
+    data class AttachResponseBoundary(val token: Long) : AcpEvent
+    /**
      * Gateway marker `_devingo/turn_running`: the hub's authoritative
      * in-flight-prompt state for this session (emitted on every 0↔nonzero
      * transition of its prompt counter). Once seen, the store treats it as
@@ -299,11 +313,14 @@ open class AcpClient(
      */
     private val dispatchEmitted = ThreadLocal.withInitial<Boolean> { false }
 
-    /** A client->agent request awaiting its response, plus its session key. */
+    /** A client->agent request awaiting its response, plus its routing metadata. */
     private class PendingCall(
         val deferred: CompletableDeferred<JsonObject>,
         /** `params.sessionId`, when the request is session-scoped. */
         val sessionId: String?,
+        val method: String,
+        /** Client-generated attach boundary token; 0 means no boundary event. */
+        val boundaryToken: Long,
     )
 
     /** Seq-accounting tombstone for a session-scoped request that timed out. */
@@ -325,24 +342,8 @@ open class AcpClient(
         _events.trySend(InboundEvent(sessionId, seq, event))
     }
 
-    /** Record a consumed journal seq; inside dispatch this marks it accounted for. */
-    private fun trackSeq(sessionId: String, seq: Long) {
-        dispatchEmitted.set(true)
-        seqTracker?.invoke(sessionId, seq)
-    }
-
     /** Called for every agent->client request; must call req.respond/respondError. */
     var requestHandler: (suspend (IncomingRequest) -> Unit)? = null
-
-    /**
-     * Called with (sessionId, seq) for every journaled frame that consumes
-     * a `_seq` outside the ordered event demux — responses to our own
-     * requests, agent->client requests held open for an answer, and
-     * `_devingo/event` frames that surface no event. The callback runs on
-     * the reader thread, in wire order, so the cursor never trails a frame
-     * the demux hasn't seen yet.
-     */
-    var seqTracker: ((sessionId: String, seq: Long) -> Unit)? = null
 
     suspend fun connect(url: String, token: String?) {
         val reqBuilder = Request.Builder().url(url)
@@ -495,11 +496,7 @@ open class AcpClient(
             ),
             timeoutMs = 120_000,
         )
-        val result = json.decodeFromJsonElement<SessionNewResult>(frame["result"] ?: frame)
-        // The result is journaled as the new session's first entry: seed the
-        // caller's cursor so a later attach doesn't replay what we saw live.
-        frame.seq()?.let { seq -> trackSeq(result.sessionId, seq) }
-        return result
+        return json.decodeFromJsonElement<SessionNewResult>(frame["result"] ?: frame)
     }
 
     /**
@@ -511,10 +508,12 @@ open class AcpClient(
         cwd: String,
         agentType: AgentType = AgentType.Default,
         refusalFallback: String = "",
+        recoveryOnly: Boolean = false,
     ): SessionNewResult {
         val meta = buildJsonObject {
             if (agentType != AgentType.Default) put("devingo/agentType", agentType.wire)
             if (refusalFallback.isNotBlank()) put("devingo/refusalFallback", refusalFallback.trim())
+            if (recoveryOnly) put("devingo/recoveryOnly", true)
         }
         val result = request(
             AcpMethods.SESSION_LOAD,
@@ -704,7 +703,12 @@ open class AcpClient(
      * events past [afterSeq]. When the journal no longer reaches that far
      * the result's `needLoad` tells the caller to fall back to session/load.
      */
-    suspend fun attach(sessionId: String, afterSeq: Long, cwd: String? = null): AttachResult = request(
+    suspend fun attach(
+        sessionId: String,
+        afterSeq: Long,
+        cwd: String? = null,
+        boundaryToken: Long = 0,
+    ): AttachResult = request(
         "_devingo/attach",
         buildJsonObject {
             put("sessionId", sessionId)
@@ -715,6 +719,7 @@ open class AcpClient(
             // session/new|load stays authoritative.
             if (!cwd.isNullOrBlank()) put("cwd", cwd)
         },
+        boundaryToken = boundaryToken,
     ).let { json.decodeFromJsonElement((it["result"] as? JsonObject) ?: it) }
 
     /** `_devingo/detach` — unsubscribe; the hub keeps hosting the session. */
@@ -1026,6 +1031,7 @@ open class AcpClient(
         method: String,
         params: JsonElement?,
         timeoutMs: Long = 60_000,
+        boundaryToken: Long = 0,
     ): JsonObject {
         val id = nextId.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
@@ -1033,7 +1039,7 @@ open class AcpClient(
         // response frame's _seq is tracked back to it in handleResponse.
         val sid = (params as? JsonObject)?.get("sessionId")
             ?.let { (it as? JsonPrimitive)?.textOrNull }
-        pending[id] = PendingCall(deferred, sid)
+        pending[id] = PendingCall(deferred, sid, method, boundaryToken)
         try {
             send(
                 buildJsonObject {
@@ -1169,11 +1175,15 @@ open class AcpClient(
         } finally {
             // A journaled frame that surfaced no event still consumed its seq
             // (unknown/info-only/malformed updates, gateway frames, open
-            // agent requests). Record it before the reader advances to the
-            // next frame or that hole reads as a live gap.
+            // agent requests). Account for it through the SAME ordered event
+            // stream: backlog coverage may depend on the final frame being a
+            // silent journaled response, and reader-thread side channels cannot
+            // express that wire position relative to the attach continuation.
             val emitted = dispatchEmitted.get() == true
             dispatchEmitted.set(false)
-            if (!emitted && sid != null && seq > 0) seqTracker?.invoke(sid, seq)
+            if (!emitted && sid != null && seq > 0) {
+                emit(sid, seq, AcpEvent.JournalSeq)
+            }
         }
     }
 
@@ -1185,16 +1195,23 @@ open class AcpClient(
         if (call == null) {
             // A session-scoped request that already timed out still consumed
             // journal sequence when the bridge eventually answered it. The
-            // requester is gone — only the cursor accounting survives.
+            // requester is gone — only the ordered cursor accounting survives.
             val tombstone = claimTimedOutCall(intId)
             if (tombstone != null && seq != null) {
-                trackSeq(tombstone.sessionId, seq)
+                emit(tombstone.sessionId, seq, AcpEvent.JournalSeq)
             }
             return
         }
         timedOutCalls.remove(intId)
+        if (call.method == "_devingo/attach" && call.boundaryToken != 0L &&
+            call.sessionId != null
+        ) {
+            // Emitted BEFORE completing the pending call and therefore before
+            // any backlog frame the bridge wrote after the attach response.
+            emit(call.sessionId, 0, AcpEvent.AttachResponseBoundary(call.boundaryToken))
+        }
         if (call.sessionId != null && seq != null) {
-            trackSeq(call.sessionId, seq)
+            emit(call.sessionId, seq, AcpEvent.JournalSeq)
         }
         val error = obj["error"] as? JsonObject
         if (error != null) {
@@ -1215,12 +1232,6 @@ open class AcpClient(
     private fun handleIncomingRequest(method: String, id: JsonElement, params: JsonElement?, seq: Long) {
         val p = params as? JsonObject
         val sessionId = (p?.get("sessionId") as? JsonPrimitive)?.textOrNull
-        // A journaled agent->client request consumed its _seq: record it
-        // NOW, on the reader thread. The handler runs async on clientScope,
-        // so seeding any later would let the next frame's liveGap check
-        // read this seq as a hole (adjacency-only — a real gap before it
-        // still trips and re-attaches).
-        if (sessionId != null && seq > 0) trackSeq(sessionId, seq)
         val req = IncomingRequest(id, method, p, sessionId, seq)
         // A handler that already answered and then throws would otherwise send
         // a SECOND message with the same id (the catch block's error response).
@@ -1302,10 +1313,6 @@ open class AcpClient(
                 )
             }
             "_devingo/event" -> {
-                // A journaled response owned by another client consumed its
-                // _seq even when nothing below surfaces an event — seed it
-                // or the next live frame reads the hole as a gap.
-                if (sessionId != null && seq > 0) trackSeq(sessionId, seq)
                 // Only a session/prompt result is a turn boundary — every
                 // other journaled response (set_mode, fs, …) is not, even
                 // when it carries an error: a bogus end would wedge running

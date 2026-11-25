@@ -414,6 +414,7 @@ try { ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest } finally { Remov
 - **位置**：`hub.go` 约 1237（load 窗口内也执行 `appendLocked`）、约 1043-1055（load 结束广播 `session_resync`）。
 - **验证**：两台客户端 A、B 都订阅同一个已托管的会话；A 触发 `session/load`；看 B 收到 resync 并重新 attach 后，转录里有没有重复消息；同时看 journal 条数是否翻倍。
 - **修法（确认后）**：load 开始时如果会话已有 journal，就清空 journal 并让 `epoch++`；回放作为新的标准历史写入；`session_resync` 带上 `{epoch, reset: true}`。客户端收到 `reset: true` 时走完整重载（`beginLoad`，从 afterSeq=0 开始），清掉旧转录，不做增量合并。旧客户端读不到 `reset` 字段，就按现有行为处理（兼容）。
+- **阶段 1 修正补充**：fresh epoch 本身超出 ring 时，attach 的 `needLoad` 不能再通过普通 `session/load` 修复——那会不断制造下一个 epoch。支持 `recoveryLoad` capability 的 bridge 接受 `session/load` 的 `_meta devingo/recoveryOnly: true`：replay 仍完整流给请求客户端，但成功结算时按事务回滚 canonical journal，不新增 reset epoch；rollback 合并 snapshot 与 load-window canonical fact 后重新执行 ring cap。旧 bridge 无此 capability 时，客户端必须 surface 终端错误，不能无声无限 retry。
 
 ### T2.5　单帧超过 8MB 会把整个 journal 清空【确认 · P2】
 - **位置**：`hub.go` `appendLocked` 约 1716-1724：循环条件 `len(s.journal) > 0 && (… || s.jBytes > journalMaxBytes)` 会连刚追加的这一条也删掉。

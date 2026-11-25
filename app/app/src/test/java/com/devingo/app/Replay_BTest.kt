@@ -31,6 +31,106 @@ class Replay_BTest {
         }
 
     @Test
+    fun `silent final backlog response completes replacement coverage`() =
+        sessionStoreHarnessTest {
+            fun route(ev: InboundEvent) {
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                store.onEvent(ev.event, ev.seq)
+            }
+
+            store.noteSeq(4)
+            store.append(Kind.User, "old")
+            store.beginReplay(0, replaceTranscript = true)
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 6,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+
+            route(InboundEvent(store.sessionId, 5, AcpEvent.AgentChunk("fresh")))
+            // The last journaled backlog entry is a session/load response that
+            // surfaces no transcript event; seq-only ordered accounting must
+            // still close coverage without waiting for the watchdog.
+            route(InboundEvent(store.sessionId, 6, AcpEvent.JournalSeq))
+            advanceUntilIdle()
+
+            assertFalse(store.resetReplayPending)
+            assertEquals(
+                listOf("fresh"),
+                store.messages.value.filter { it.kind == Kind.Agent }.map { it.text },
+            )
+        }
+
+    @Test
+    fun `watchdog aborts incomplete replacement instead of committing it`() =
+        sessionStoreHarnessTest {
+            var aborts = 0
+            store.onReplayAborted = { aborts++ }
+            store.noteSeq(4)
+            store.append(Kind.User, "old")
+            store.beginReplay(0, replaceTranscript = true)
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 6,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+
+            store.noteSeq(5)
+            store.onEvent(AcpEvent.AgentChunk("partial"), 5)
+            advanceTimeBy(20_000)
+            advanceUntilIdle()
+
+            assertEquals(1, aborts)
+            assertTrue(store.resetReplayPending)
+            assertEquals(
+                listOf("old"),
+                store.messages.value.filter { it.kind == Kind.User }.map { it.text },
+            )
+            assertTrue(
+                store.messages.value.none { it.kind == Kind.Agent && it.text == "partial" },
+            )
+        }
+
+    @Test
+    fun `replacement drain drops superseded stream frames before response boundary`() =
+        sessionStoreHarnessTest {
+            fun chunk(seq: Long) = InboundEvent(
+                store.sessionId, seq, AcpEvent.AgentChunk("x$seq"),
+            )
+
+            store.noteSeq(4)
+            val token = store.beginReplay()
+            // Old-epoch backlog/live copies that reached the socket before the
+            // attach response. They are numerically covered by the replacement
+            // backlog high-water, but do not belong to the replacement stream.
+            store.deferIfReplaying(chunk(5))
+            store.deferIfReplaying(chunk(6))
+            store.noteAttachResponseBoundary(token)
+            // Fresh replacement backlog copies written after the response.
+            store.deferIfReplaying(chunk(7))
+            store.deferIfReplaying(chunk(8))
+            store.markAttached(
+                AttachResult(
+                    sessionId = store.sessionId,
+                    running = false,
+                    lastSeq = 8,
+                    reset = true,
+                ),
+            )
+            store.endReplay()
+
+            assertEquals(listOf(7L, 8L), store.drainDeferred().map { it.seq })
+        }
+
+    @Test
     fun `live copy drained before backlog copy reaches transcript exactly once`() =
         sessionStoreHarnessTest {
             fun route(ev: InboundEvent, fromDrain: Boolean = false) {
@@ -201,12 +301,15 @@ class Replay_BTest {
             store.append(Kind.Agent, "old agent")
             store.noteSeq(5)
 
-            // A reconnect started as an ordinary incremental attach. The first
-            // backlog frame landing while the RPC is in flight must still defer;
-            // conversion below must not drop that deferred copy.
-            store.beginReplay(replayFromSeq = 5, replaceTranscript = false)
+            // A reconnect started as an ordinary incremental attach. Frames
+            // reaching the socket before the attach response are already inside
+            // the replacement backlog the bridge writes after that response, so
+            // conversion must drop this deferred superseded copy rather than
+            // interleaving it ahead of the replacement stream.
+            val token = store.beginReplay(replayFromSeq = 5, replaceTranscript = false)
             val deferred = InboundEvent(store.sessionId, 6, AcpEvent.UserChunk("fresh user"))
             assertTrue(store.deferIfReplaying(deferred))
+            store.noteAttachResponseBoundary(token)
 
             store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 7, reset = true))
             store.endReplay()
@@ -214,6 +317,7 @@ class Replay_BTest {
             assertTrue(store.resetReplayPending)
             assertTrue(store.stagedIsReplacement)
             store.drainDeferred().forEach { route(it, fromDrain = true) }
+            route(InboundEvent(store.sessionId, 6, AcpEvent.UserChunk("fresh user")))
             route(InboundEvent(store.sessionId, 7, AcpEvent.AgentChunk("fresh agent")))
             advanceTimeBy(121)
             advanceUntilIdle()
