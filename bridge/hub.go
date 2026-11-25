@@ -104,7 +104,6 @@ type journalSnapshot struct {
 	nextSeq    uint64
 	epoch      uint64
 	epochStart uint64
-	loadReset  bool
 }
 
 // agentReq is an unanswered agent->client request (a permission prompt or a
@@ -127,6 +126,7 @@ type agentReq struct {
 type clientReq struct {
 	proc    *devinProc
 	client  *Client // nil once the client is gone; kept for journal state
+	owner   *Client // stable bookkeeping identity after client is cleared on disconnect
 	origID  json.RawMessage
 	method  string
 	sid     string          // params.sessionId when session-scoped
@@ -138,6 +138,10 @@ type clientReq struct {
 	// side decrements only when this paired flag is set (`!` user-shell
 	// prompts don't count: they run in the shell, not as a turn).
 	promptCounted bool
+	// Session bookkeeping is released exactly once. procDied and a racing
+	// write failure can otherwise both settle the same request and drive
+	// inflight/running negative.
+	flightReleased bool
 }
 
 type callResult struct {
@@ -158,12 +162,18 @@ type Session struct {
 	                    // start, not from when it attached (C1 / T6.2).
 	inflight     int // in-flight session-scoped requests of any method
 	subs         map[*Client]bool
-	loaders      map[*Client]int // in-flight session/load refcount per client; replay routes only to them
-	cwd          string          // workspace root from session/new|load params — /fs/write resolves under it
-	procKey      string          // spawn profile hosting this session — routes every session-scoped frame ("" = resident default)
-	journal      []journalEntry  // ring: oldest at index 0
-	jBytes       int
-	nextSeq      uint64 // 1-based; entry seq == nextSeq-1 after append
+	// One session/load at a time reaches devin; overlapping requests wait in
+	// loadQueue. loadActive is the transaction/audience window and survives
+	// the loader's disconnect — the agent-side replay cannot be un-started.
+	// loaders is only the live audience/refcount used to route that replay.
+	loadActive bool
+	loadQueue  []queuedSessionLoad
+	loaders    map[*Client]int
+	cwd        string         // workspace root from session/new|load params — /fs/write resolves under it
+	procKey    string         // spawn profile hosting this session — routes every session-scoped frame ("" = resident default)
+	journal    []journalEntry // ring: oldest at index 0
+	jBytes     int
+	nextSeq    uint64 // 1-based; entry seq == nextSeq-1 after append
 	// Journal epoch (T2.4): a session/load re-hosting an already-journaled
 	// session replays the SAME history — appending it would double every
 	// transcript. The journal is cleared at load start instead and the
@@ -176,14 +186,12 @@ type Session struct {
 	// servable exactly while the ring still reaches back to it.
 	epoch      uint64
 	epochStart uint64
-	loadReset  bool // a reset happened for the in-flight load(s); consumed by the next resync
 	// A load reset is transactional: the replay streams into the optimistic
-	// new epoch, but the pre-reset journal is restored when every overlapping
-	// load fails. loadResetSuccess records that at least one load in the
-	// transaction succeeded; only then is the new epoch committed.
-	loadSnapshot     *journalSnapshot
-	loadResetSuccess bool
-	pending          map[int64]*agentReq
+	// new epoch, but the pre-reset journal is restored when that load fails.
+	// Loads are serialized per session, so one transaction has exactly one
+	// success/failure settling it.
+	loadSnapshot *journalSnapshot
+	pending      map[int64]*agentReq
 	lastInfo     json.RawMessage // last session/new|load result (configOptions etc.), kept current by syncConfigLocked
 	lastPrompter *Client         // preferred target for non-permission agent requests
 	idleSince    time.Time       // when it last became idle (no subs/in-flight/pending)
@@ -232,6 +240,14 @@ type devinProc struct {
 type queuedOp struct {
 	client *Client
 	data   []byte // private copy — conn buffers are reused
+	head   rpcHead
+}
+
+// queuedSessionLoad is a client load request held behind the session's
+// active load. data is a private copy for the same reason as queuedOp.
+type queuedSessionLoad struct {
+	client *Client
+	data   []byte
 	head   rpcHead
 }
 
@@ -675,11 +691,23 @@ func (h *Hub) procDied(p *devinProc, cause error) {
 	p.queue = nil
 	log.Printf("devin acp process down (pid %d): %v", p.pid, cause)
 
+	loadsToPump := map[*Session]bool{}
 	for id, cr := range h.pendingClient {
 		if cr.proc != p {
 			continue
 		}
 		delete(h.pendingClient, id)
+		if cr.waiter == nil && cr.session != nil {
+			// A proc death is the response path for every request it owed:
+			// release the exact forward-time bookkeeping once. In particular,
+			// an active load must settle as failed before agent_dead is
+			// journaled, or the optimistic epoch would remain the journal's
+			// permanent state.
+			if release := h.releaseFlightLocked(cr); release.loadFinished {
+				h.finishSessionLoadLocked(cr.session, false, cr.client)
+				loadsToPump[cr.session] = true
+			}
+		}
 		if cr.waiter != nil {
 			cr.waiter <- callResult{err: cause}
 		} else {
@@ -728,6 +756,12 @@ func (h *Hub) procDied(p *devinProc, cause error) {
 			h.deliver(op.client, errorFrame(op.head.ID, -32000,
 				"devin process restarting: "+cause.Error()))
 		}
+	}
+	// Queued loads belong to the dead process epoch too: drain them in FIFO
+	// order as immediate failures rather than replaying a possibly stale load
+	// onto whatever replacement process appears later.
+	for s := range loadsToPump {
+		h.pumpSessionLoadQueue(s)
 	}
 }
 
@@ -884,24 +918,111 @@ func (h *Hub) fanAuthenticate(src *devinProc, head rpcHead, data []byte) {
 	}
 }
 
-// forwardToDevin rewrites the request id onto the internal sequence,
-// registers it for the response, applies session bookkeeping and writes it.
-// Client notifications (no id) get no response — they forward verbatim.
-func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte) {
-	if len(head.ID) == 0 {
-		if err := p.writeLine(data); err != nil {
-			log.Printf("forward notification %s: %v", head.Method, err)
-		}
-		return
+// flightRelease is the once-only undo of the session bookkeeping claimed
+// when a client request was forwarded. promptEnded marks a running 1→0 edge;
+// loadFinished marks the end of the serialized session/load window.
+type flightRelease struct {
+	released     bool
+	promptEnded  bool
+	wasLoader    bool
+	loadFinished bool
+}
+
+// releaseFlightLocked settles cr's session bookkeeping exactly once. The
+// pendingClient map cannot express ownership by itself: procDied can settle
+// an entry while the forwarding goroutine is still inside writeLine and will
+// later observe the write failure. cr.owner stays stable when removeClient
+// clears cr.client, so loader/lastPrompter bookkeeping unpairs correctly.
+// Caller holds h.mu.
+func (h *Hub) releaseFlightLocked(cr *clientReq) flightRelease {
+	s := cr.session
+	if s == nil || cr.flightReleased {
+		return flightRelease{}
 	}
-	h.mu.Lock()
+	cr.flightReleased = true
+	out := flightRelease{released: true}
+	s.inflight--
+	if cr.promptCounted {
+		s.running--
+		if s.lastPrompter == cr.owner {
+			s.lastPrompter = nil
+		}
+		if s.running == 0 {
+			s.turnStartedAt = 0
+			s.stopStallTimerLocked()
+			h.broadcastTurnStateLocked(s)
+			out.promptEnded = true
+		}
+	}
+	if cr.method == "session/load" {
+		if s.loadActive {
+			s.loadActive = false
+			out.loadFinished = true
+		}
+		if cr.owner != nil && s.loaders[cr.owner] > 0 {
+			out.wasLoader = true
+			s.loaders[cr.owner]--
+			if s.loaders[cr.owner] == 0 {
+				delete(s.loaders, cr.owner)
+			}
+		}
+	}
+	return out
+}
+
+// finishSessionLoadLocked settles the optimistic journal epoch and tells
+// non-loader subscribers to re-attach. Failure restores the pre-load epoch;
+// success commits it. The marker is journaled either way because genuinely
+// new traffic may have been withheld from subscribers during the load window.
+// Caller holds h.mu.
+func (h *Hub) finishSessionLoadLocked(s *Session, success bool, except *Client) {
+	resetCommitted := s.finishLoadResetLocked(success)
+	params := map[string]any{"sessionId": s.id, "epoch": s.epoch}
+	if resetCommitted {
+		params["reset"] = true
+	}
+	h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync", params), except)
+}
+
+// queueSessionLoadLocked serializes session/load per session. A second load
+// must not enter devin while the first replay is streaming: both replays are
+// the same canonical history, and interleaving them would append it twice to
+// the journal (and to each loader's transcript). Caller holds h.mu.
+func (h *Hub) queueSessionLoadLocked(c *Client, head rpcHead, data []byte) bool {
+	if head.Method != "session/load" {
+		return false
+	}
+	s := h.sessions[head.Params.SessionID]
+	if s == nil || (!s.loadActive && len(s.loadQueue) == 0) {
+		return false
+	}
+	s.loadQueue = append(s.loadQueue, queuedSessionLoad{
+		client: c,
+		data:   append([]byte(nil), data...),
+		head:   head,
+	})
+	return true
+}
+
+// prepareClientRequestLocked registers one devin-bound request and applies
+// its forward-time session bookkeeping. The write itself must happen after
+// h.mu is released; writeClientRequest owns the failure settlement.
+func (h *Hub) prepareClientRequestLocked(
+	c *Client,
+	p *devinProc,
+	head rpcHead,
+	data []byte,
+) (int64, *clientReq, []byte) {
 	internal := h.nextID + 1
 	h.nextID = internal
-	cr := &clientReq{proc: p, client: c, origID: head.ID, method: head.Method, sid: head.Params.SessionID, cwd: head.Params.Cwd}
+	cr := &clientReq{
+		proc: p, client: c, owner: c,
+		origID: head.ID, method: head.Method,
+		sid: head.Params.SessionID, cwd: head.Params.Cwd,
+	}
 	h.pendingClient[internal] = cr
-	var s *Session
 	if cr.sid != "" {
-		s = h.getSessionLocked(cr.sid, p.key)
+		s := h.getSessionLocked(cr.sid, p.key)
 		cr.session = s
 		s.inflight++
 		// Any in-flight session-scoped request — not just prompt — keeps
@@ -925,73 +1046,112 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 				}
 			}
 		case "session/load":
+			s.loadActive = true
 			s.loaders[c]++
-			if len(s.journal) > 0 && s.loadSnapshot == nil {
+			if len(s.journal) > 0 {
 				// Re-load of an already-journaled session: devin's replay
 				// IS the same history — appending it would double every
 				// transcript. Optimistically clear the journal so the replay
 				// becomes the new canonical epoch (T2.4), but keep the old
-				// state snapshotted until a load succeeds; a failed load must
-				// leave the pre-reset journal attachable. Overlapping loads
-				// join this one transaction instead of resetting the replay
-				// epoch a second time.
+				// state snapshotted until the load succeeds; a failed load
+				// must leave the pre-reset journal attachable.
 				s.loadSnapshot = &journalSnapshot{
 					journal:    append([]journalEntry(nil), s.journal...),
 					jBytes:     s.jBytes,
 					nextSeq:    s.nextSeq,
 					epoch:      s.epoch,
 					epochStart: s.epochStart,
-					loadReset:  s.loadReset,
 				}
 				s.journal = nil
 				s.jBytes = 0
 				s.epoch++
 				s.epochStart = s.nextSeq
-				s.loadReset = true
-				s.loadResetSuccess = false
 			}
 		}
 	}
-	h.mu.Unlock()
+	return internal, cr, rewriteID(data, rawInt(internal))
+}
 
-	wire := rewriteID(data, rawInt(internal))
-	if err := p.writeLine(wire); err != nil {
+// writeClientRequest writes a prepared request and settles it when the write
+// itself fails. Ownership is the pendingClient entry: once procDied has taken
+// it, the process-died error is the one settlement and this late write error
+// must not release the counters a second time.
+func (h *Hub) writeClientRequest(internal int64, cr *clientReq, wire []byte) {
+	if err := cr.proc.writeLine(wire); err != nil {
+		var pump *Session
 		h.mu.Lock()
+		if h.pendingClient[internal] != cr {
+			h.mu.Unlock()
+			return
+		}
 		delete(h.pendingClient, internal)
-		if s != nil {
-			s.inflight--
-			switch head.Method {
-			case "session/prompt":
-				if cr.promptCounted {
-					s.running--
-					if s.lastPrompter == c {
-						s.lastPrompter = nil
-					}
-					if s.running == 0 {
-						s.turnStartedAt = 0
-						s.stopStallTimerLocked()
-						h.broadcastTurnStateLocked(s)
-					}
-				}
-			case "session/load":
-				s.loaders[c]--
-				if s.loaders[c] == 0 {
-					delete(s.loaders, c)
-				}
-				if len(s.loaders) == 0 {
-					// The write failed before devin could answer; with no
-					// overlapping load left to succeed, the optimistic epoch
-					// rolls back here rather than surviving as an empty journal.
-					s.finishLoadResetLocked(false)
-				}
-			}
+		release := h.releaseFlightLocked(cr)
+		if release.loadFinished {
+			h.finishSessionLoadLocked(cr.session, false, cr.client)
+			pump = cr.session
+		}
+		if cr.session != nil {
 			// Whatever state the request claimed is rolled back above; a
 			// lazily-created session (foreign sid) must not leak unarmed.
-			s.maybeArmIdleLocked(h)
+			cr.session.maybeArmIdleLocked(h)
 		}
 		h.mu.Unlock()
-		h.deliver(c, errorFrame(head.ID, -32000, "write to devin: "+err.Error()))
+		h.deliver(cr.client, errorFrame(cr.origID, -32000, "write to devin: "+err.Error()))
+		if pump != nil {
+			h.pumpSessionLoadQueue(pump)
+		}
 	}
+}
+
+// pumpSessionLoadQueue starts the oldest waiting load once the session's
+// active load has fully settled. The queue stays non-empty until the next
+// load is registered, so a concurrent third load cannot overtake it in the
+// gap before this function reacquires h.mu.
+func (h *Hub) pumpSessionLoadQueue(s *Session) {
+	for {
+		h.mu.Lock()
+		if s.loadActive || len(s.loadQueue) == 0 {
+			h.mu.Unlock()
+			return
+		}
+		q := s.loadQueue[0]
+		s.loadQueue[0] = queuedSessionLoad{}
+		s.loadQueue = s.loadQueue[1:]
+		if q.client == nil || q.client.dead {
+			h.mu.Unlock()
+			continue
+		}
+		p := h.procs[s.procKey]
+		if p == nil || !p.isReady() {
+			h.mu.Unlock()
+			h.deliver(q.client, errorFrame(q.head.ID, -32000, "devin process unavailable"))
+			continue
+		}
+		internal, cr, wire := h.prepareClientRequestLocked(q.client, p, q.head, q.data)
+		h.mu.Unlock()
+		h.writeClientRequest(internal, cr, wire)
+		return
+	}
+}
+
+// forwardToDevin rewrites the request id onto the internal sequence,
+// registers it for the response, applies session bookkeeping and writes it.
+// Client notifications (no id) get no response — they forward verbatim.
+func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte) {
+	if len(head.ID) == 0 {
+		if err := p.writeLine(data); err != nil {
+			log.Printf("forward notification %s: %v", head.Method, err)
+		}
+		return
+	}
+	h.mu.Lock()
+	if h.queueSessionLoadLocked(c, head, data) {
+		h.mu.Unlock()
+		return
+	}
+	internal, cr, wire := h.prepareClientRequestLocked(c, p, head, data)
+	h.mu.Unlock()
+	h.writeClientRequest(internal, cr, wire)
 }
 
 // clientResponse answers a pending agent->client request; first reply wins.
@@ -1144,7 +1304,16 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 
 	raw := rewriteID(line, cr.origID) // frame as the client should see it
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	var pumpLoad *Session
+	defer func() {
+		h.mu.Unlock()
+		// The next queued load only starts after this response (and its
+		// resync marker) are fully journaled; until then the queue itself
+		// blocks newer loads from overtaking it.
+		if pumpLoad != nil {
+			h.pumpSessionLoadQueue(pumpLoad)
+		}
+	}()
 	// A client-driven authenticate that succeeded upgrades the whole
 	// process — subsequent client authenticates get the fast ack.
 	if cr.method == "authenticate" && !failed {
@@ -1164,25 +1333,15 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 	// Bookkeeping pairs with the forward-time increments on the session
 	// object that was marked — h.sessions[sid] may be a different (or
 	// gone) session after a delete+lazy-recreate edge.
+	var release flightRelease
 	if cr.session != nil {
-		cr.session.inflight--
+		release = h.releaseFlightLocked(cr)
 		cr.session.lastDevinActivity = time.Now()
-		if cr.promptCounted {
-			cr.session.running--
-			if cr.session.lastPrompter == cr.client {
-				cr.session.lastPrompter = nil
-			}
-			if cr.session.running == 0 {
-				cr.session.turnStartedAt = 0
-				cr.session.stopStallTimerLocked()
-				h.broadcastTurnStateLocked(cr.session)
-			}
-			// Offline push: a turn that just ended with no live audience
-			// still reaches the user. s == cr.session confines this to the
-			// still-hosted session (a deleted mid-turn one drops out).
-			if cr.session.running == 0 && s == cr.session && !s.hasAudienceLocked() {
-				bridgePush.notify("任务完成", false)
-			}
+		// Offline push: a turn that just ended with no live audience
+		// still reaches the user. s == cr.session confines this to the
+		// still-hosted session (a deleted mid-turn one drops out).
+		if release.promptEnded && s == cr.session && !s.hasAudienceLocked() {
+			bridgePush.notify("任务完成", false)
 		}
 	}
 	if s == nil {
@@ -1199,17 +1358,10 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			s.lastInfo = append(json.RawMessage(nil), head.Result...)
 		}
 	case "session/load":
-		wasLoader := cr.session.loaders[cr.client] > 0
-		if wasLoader {
-			cr.session.loaders[cr.client]--
-			if cr.session.loaders[cr.client] == 0 {
-				delete(cr.session.loaders, cr.client)
-			}
-		}
 		if !failed {
-			if wasLoader {
-				// A client that detached (or died) mid-load forfeited the
-				// subscription — re-adding it would resurrect a detach.
+			if release.wasLoader {
+				// loaders still holds only a live, non-detached audience — a
+				// client removed from it mid-load forfeited the subscription.
 				h.subscribeLocked(cr.client, s)
 			}
 			if cr.cwd != "" {
@@ -1217,35 +1369,13 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			}
 			s.lastInfo = append(json.RawMessage(nil), head.Result...)
 		}
-		loadsDone := len(s.loaders) == 0
-		resetCommitted := false
-		if loadsDone {
+		if release.loadFinished {
 			// Failed loads roll the optimistic epoch back before the resync
-			// marker and this response are journaled: old history must stay
-			// exactly attachable, with sequence allocation resuming at the
-			// pre-load high-water mark.
-			resetCommitted = s.finishLoadResetLocked(!failed)
-		}
-		if loadsDone {
-			// The delivery pool flips back to subscribers — but everything
-			// journaled during the load window was pushed to loaders only.
-			// Replay and live traffic are indistinguishable inside the
-			// window, so genuinely-new events may have been withheld from
-			// the other subscribers: tell them to re-attach with their
-			// lastSeq, which replays the journaled gap. Fires on success
-			// and failure alike; journaled so a kicked/reconnecting
-			// subscriber sees the same hint. The loader itself is excluded
-			// — it already holds the full replay.
-			// reset:true (T2.4) marks a load whose epoch was COMMITTED by a
-			// successful response — incremental cursors would duplicate the
-			// transcript, so epoch-aware clients re-read from afterSeq=0.
-			// A failed load rolled the epoch back and must never claim it.
-			params := map[string]any{"sessionId": s.id, "epoch": s.epoch}
-			if resetCommitted {
-				params["reset"] = true
-			}
-			s.loadReset = false
-			h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync", params), cr.client)
+			// marker and this response are journaled: old history stays exactly
+			// attachable. A successful reset commits; only then reset:true is
+			// emitted (T2.4). The loader itself is excluded — it holds the replay.
+			h.finishSessionLoadLocked(cr.session, !failed, cr.client)
+			pumpLoad = cr.session
 		}
 	case "session/delete":
 		if !failed {
@@ -1474,7 +1604,10 @@ func (h *Hub) agentReqTargetsLocked(s *Session, method string) []*Client {
 // traffic is replay addressed to them — otherwise it is the subscribers.
 // (T2.8: this used to be copy-pasted at three call sites.)
 func (s *Session) audienceLocked() map[*Client]bool {
-	if len(s.loaders) > 0 {
+	if s.loadActive {
+		// The load window stays closed even when its loader detached or died:
+		// replay frames are canonical history, not live traffic for the other
+		// subscribers. With no live loader the pool is simply empty.
 		pool := make(map[*Client]bool, len(s.loaders))
 		for c := range s.loaders {
 			pool[c] = true
@@ -1995,22 +2128,17 @@ func (s *Session) earliestSeq() uint64 {
 	return s.journal[0].seq
 }
 
-// finishLoadResetLocked settles the optimistic journal epoch once the last
-// overlapping session/load answered. Any success commits the new epoch by
-// dropping the snapshot; otherwise every transactional field rewinds to the
-// pre-load state. It reports whether a reset epoch was committed.
+// finishLoadResetLocked settles one serialized session/load transaction.
+// Success commits the optimistic epoch by dropping the snapshot; failure
+// rewinds every transactional field to the pre-load state. It reports whether
+// a reset epoch was committed.
 func (s *Session) finishLoadResetLocked(success bool) bool {
-	if success {
-		s.loadResetSuccess = true
-	}
 	snap := s.loadSnapshot
 	if snap == nil {
-		s.loadResetSuccess = false
 		return false
 	}
-	if s.loadResetSuccess {
+	if success {
 		s.loadSnapshot = nil
-		s.loadResetSuccess = false
 		return true
 	}
 	s.journal = snap.journal
@@ -2018,9 +2146,7 @@ func (s *Session) finishLoadResetLocked(success bool) bool {
 	s.nextSeq = snap.nextSeq
 	s.epoch = snap.epoch
 	s.epochStart = snap.epochStart
-	s.loadReset = snap.loadReset
 	s.loadSnapshot = nil
-	s.loadResetSuccess = false
 	return false
 }
 
@@ -2397,7 +2523,6 @@ func (h *Hub) removeClient(c *Client, reapTTL time.Duration) {
 	delete(h.clients, c)
 	for s := range c.sessions {
 		delete(s.subs, c)
-		delete(s.loaders, c)
 		if s.lastPrompter == c {
 			s.lastPrompter = nil
 		}
@@ -2408,6 +2533,25 @@ func (h *Hub) removeClient(c *Client, reapTTL time.Duration) {
 		}
 	}
 	c.sessions = map[*Session]bool{}
+	// Loader bookkeeping is not tied to subscription membership: a client can
+	// die while its first-ever load is still streaming. Remove its refcount and
+	// any queued loads here; the active request itself remains owned by the
+	// pending entry so its response still settles the journal epoch once.
+	for _, s := range h.sessions {
+		delete(s.loaders, c)
+		if len(s.loadQueue) > 0 {
+			kept := s.loadQueue[:0]
+			for _, q := range s.loadQueue {
+				if q.client != c {
+					kept = append(kept, q)
+				}
+			}
+			for i := len(kept); i < len(s.loadQueue); i++ {
+				s.loadQueue[i] = queuedSessionLoad{}
+			}
+			s.loadQueue = kept
+		}
+	}
 	for _, cr := range h.pendingClient {
 		if cr.client == c {
 			cr.client = nil

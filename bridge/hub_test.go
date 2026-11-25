@@ -33,7 +33,9 @@ type rpcMsg = map[string]any
 //	initialize   -> canned result (marker: agentInfo.name == "stubdevin",
 //	                authMethods: [] so the gateway skips authenticate)
 //	session/new  -> sessionId S001, S002, ... (counter)
-//	session/load -> two replay updates for params.sessionId, then result
+//	session/load -> two replay updates for params.sessionId, then result;
+//	                testSlowFail waits 700ms before erroring (load queueing);
+//	                testHangLoad emits replay-1 then never answers (mid-load death)
 //	session/prompt -> three chunk updates; "PERM" in the prompt text also
 //	                emits session/request_permission with devin-side id 910,
 //	                then the prompt result; "ELICIT" also emits
@@ -191,8 +193,16 @@ func main() {
 			respond(id, res)
 		case "session/load":
 			notifyUpdate(sid, "replay-1")
+			if params["testHangLoad"] == true {
+				// Half a replay, then silence: procDied must settle this as a
+				// failed load instead of leaving the optimistic epoch open.
+				break
+			}
 			notifyUpdate(sid, "replay-2")
-			if params["testFail"] == true {
+			if params["testSlowFail"] == true {
+				time.Sleep(700 * time.Millisecond)
+			}
+			if params["testFail"] == true || params["testSlowFail"] == true {
 				send(rpc{"jsonrpc": "2.0", "id": id, "error": rpc{"code": -32000, "message": "scripted load failure"}})
 				break
 			}
@@ -1903,6 +1913,157 @@ func TestFailedSessionLoadRestoresJournalEpoch(t *testing.T) {
 	}
 }
 
+// Overlapping loads of one session must serialize: the second waits while
+// the first replay transaction is open, then starts only after that failure
+// rolls back. Joining both replays into one epoch would append the same
+// canonical history twice.
+func TestOverlappingSessionLoadsSerialize(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testSlowFail": true,
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readStats(t, stats), `"testSlowFail":true`) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), `"testSlowFail":true`) {
+		t.Fatalf("first load never reached devin:\n%s", readStats(t, stats))
+	}
+
+	a.request(t, 11, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	time.Sleep(250 * time.Millisecond) // the stub's first failure is held for 700ms
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	active, queued := s.loadActive, len(s.loadQueue)
+	bridgeHub.mu.Unlock()
+	if !active || queued != 1 {
+		t.Fatalf("second load was not serialized behind the first: active=%v queued=%d", active, queued)
+	}
+	if n := countStats(t, stats, `"method":"session/load"`); n != 1 {
+		t.Fatalf("devin received %d overlapping loads, want 1:\n%s", n, readStats(t, stats))
+	}
+
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("slow load did not fail as scripted: %v", resp)
+	}
+	resp = a.awaitID(t, 11, 20*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("queued load did not run after the first settled: %v", resp["error"])
+	}
+	if n := countStats(t, stats, `"method":"session/load"`); n != 2 {
+		t.Fatalf("devin received %d loads, want the serialized pair:\n%s", n, readStats(t, stats))
+	}
+
+	bridgeHub.mu.Lock()
+	s = bridgeHub.sessions[sid]
+	replays := 0
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), "replay-1") {
+			replays++
+		}
+	}
+	active, queued = s.loadActive, len(s.loadQueue)
+	bridgeHub.mu.Unlock()
+	if active || queued != 0 {
+		t.Fatalf("load transaction left active=%v queued=%d", active, queued)
+	}
+	if replays != 1 {
+		t.Fatalf("serialized reload journaled replay-1 %d times, want exactly 1", replays)
+	}
+}
+
+// procDied is the terminal response for every request the dead process owed.
+// A half-streamed load must therefore roll its optimistic epoch back before
+// agent_dead is journaled — otherwise the empty replay epoch becomes permanent.
+func TestProcDiedSettlesMidLoadAsFailure(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	mustAttachResult(t, b, 1)
+	b.drain(300 * time.Millisecond)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	epochBefore, epochStartBefore, nextSeqBefore := s.epoch, s.epochStart, s.nextSeq
+	p := bridgeHub.procs[""]
+	bridgeHub.mu.Unlock()
+
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testHangLoad": true,
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readStats(t, stats), `"testHangLoad":true`) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), `"testHangLoad":true`) {
+		t.Fatalf("hanging load never reached devin:\n%s", readStats(t, stats))
+	}
+	killProcessTree(p.cmd)
+
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("mid-load process death did not error the load: %v", resp)
+	}
+
+	// Subscribers must first get the failed-load resync (the epoch rollback's
+	// boundary) and only then the process-death marker.
+	deadline = time.Now().Add(20 * time.Second)
+	order := []string{}
+	for len(order) < 2 && time.Now().Before(deadline) {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if method, _ := m["method"].(string); method == "_devingo/session_resync" || method == "_devingo/agent_dead" {
+			order = append(order, method)
+		}
+	}
+	if len(order) != 2 || order[0] != "_devingo/session_resync" || order[1] != "_devingo/agent_dead" {
+		t.Fatalf("post-death marker order = %v, want session_resync then agent_dead", order)
+	}
+
+	bridgeHub.mu.Lock()
+	s = bridgeHub.sessions[sid]
+	replays := 0
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), "replay-1") {
+			replays++
+		}
+	}
+	active := s.loadActive
+	snapshotOpen := s.loadSnapshot != nil
+	inflight, running := s.inflight, s.running
+	epochAfter, epochStartAfter, nextSeqAfter := s.epoch, s.epochStart, s.nextSeq
+	bridgeHub.mu.Unlock()
+
+	if active || snapshotOpen {
+		t.Fatalf("mid-load death left transaction open: active=%v snapshot=%v", active, snapshotOpen)
+	}
+	if inflight != 0 || running != 0 {
+		t.Fatalf("mid-load death left counters inflight=%d running=%d", inflight, running)
+	}
+	if epochAfter != epochBefore || epochStartAfter != epochStartBefore {
+		t.Fatalf("mid-load death changed epoch (%d/%d → %d/%d)",
+			epochBefore, epochStartBefore, epochAfter, epochStartAfter)
+	}
+	if replays != 0 {
+		t.Fatalf("mid-load death left %d partial replay frames in the journal", replays)
+	}
+	if nextSeqAfter != nextSeqBefore+2 {
+		t.Fatalf("nextSeq = %d, want rollback high-water %d plus resync+agent_dead",
+			nextSeqAfter, nextSeqBefore)
+	}
+}
+
 // Internal request ids are sequential and guessable — a client outside a
 // session's audience must not consume or resolve its pending requests.
 func TestForeignClientCannotAnswerPermission(t *testing.T) {
@@ -2867,6 +3028,37 @@ func TestRewriteIDKeepsHTMLBytes(t *testing.T) {
 	}
 }
 
+// The proc-death/write-failure race has exactly one settlement owner. Once
+// releaseFlightLocked has run, a losing second path must be a no-op — not
+// another decrement that drives inflight/running negative.
+func TestFlightReleaseSettlesExactlyOnce(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("SETTLE", "")
+	c := &Client{hub: h, sessions: map[*Session]bool{}}
+	cr := &clientReq{
+		client: c, owner: c, method: "session/prompt",
+		session: s, promptCounted: true,
+	}
+	s.inflight, s.running = 1, 1
+	s.lastPrompter = c
+
+	first := h.releaseFlightLocked(cr)
+	second := h.releaseFlightLocked(cr)
+	inflight, running := s.inflight, s.running
+	h.mu.Unlock()
+
+	if !first.released || !first.promptEnded {
+		t.Fatalf("first release = %+v, want the prompt settlement", first)
+	}
+	if second.released {
+		t.Fatalf("second release = %+v, want no-op", second)
+	}
+	if inflight != 0 || running != 0 {
+		t.Fatalf("double settlement left inflight=%d running=%d", inflight, running)
+	}
+}
+
 // T2.8.8: audienceLocked — loaders own the pool during a load window,
 // subscribers otherwise.
 func TestAudienceLockedPoolSelection(t *testing.T) {
@@ -2879,6 +3071,7 @@ func TestAudienceLockedPoolSelection(t *testing.T) {
 	if pool := s.audienceLocked(); !pool[cSub] || len(pool) != 1 {
 		t.Fatal("plain audience is not the subscriber set")
 	}
+	s.loadActive = true
 	s.loaders[cLoad] = 1
 	pool := s.audienceLocked()
 	if !pool[cLoad] || pool[cSub] {
