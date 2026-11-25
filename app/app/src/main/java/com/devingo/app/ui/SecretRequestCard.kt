@@ -1,12 +1,7 @@
 package com.devingo.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -72,18 +67,27 @@ fun SecretRequestCard(
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }
     }
+    val motion = LocalMotion.current
     AnimatedVisibility(
         visible = pending != null,
         modifier = modifier.fillMaxWidth(),
-        enter = slideInVertically(
-            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        ) { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        enter = motion.bottomCardIn(),
+        exit = motion.bottomCardOut(),
     ) {
-        // Resolve with the rendered card's identity — the exit-animation
-        // ghost must not answer a newly pushed head.
-        lastPending?.let { p ->
-            SecretRequestCardContent(p) { onResolve(p, it) }
+        // M5: consecutive secret asks (A→B with no null in between)
+        // cross-swap instead of snapping. Keyed by the pending object —
+        // every request carries a unique completion — so each side of the
+        // transition renders its own card.
+        lastPending?.let { lp ->
+            AnimatedContent(
+                targetState = lp,
+                transitionSpec = { motion.swap() },
+                label = "secretSwap",
+            ) { p ->
+                // Resolve with the rendered card's identity — the
+                // exit-animation ghost must not answer a newly pushed head.
+                SecretRequestCardContent(p) { onResolve(p, it) }
+            }
         }
     }
 }

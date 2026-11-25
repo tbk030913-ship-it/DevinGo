@@ -1,10 +1,6 @@
 package com.devingo.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +66,7 @@ fun RevertSheet(
     val previews = remember { mutableStateMapOf<String, PreviewState>() }
     val scope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
 
     val selected = steps.firstOrNull { it.stepId == selectedId }
 
@@ -128,12 +125,17 @@ fun RevertSheet(
                     }
                 }
             }
+            // M12: retain the last non-null selection for the collapse —
+            // otherwise the content empties first and a blank container
+            // shrinks after it.
+            val lastSelected = remember { mutableStateOf(selected) }
+            if (selected != null) lastSelected.value = selected
             AnimatedVisibility(
                 visible = selected != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
+                enter = motion.expandIn(),
+                exit = motion.collapseOut(),
             ) {
-                selected?.let { step ->
+                lastSelected.value?.let { step ->
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         PreviewBlock(
                             state = previews[step.stepId] ?: PreviewState.Loading,

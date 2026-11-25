@@ -43,13 +43,24 @@ class Prefs(context: Context) {
     private val _host = MutableStateFlow(host)
     val hostFlow: StateFlow<String> = _host.asStateFlow()
 
-    private val hostListener =
+    /**
+     * Live mirror of [reduceMotion] — same cross-instance listener sync as
+     * [hostFlow], so the theme reacts to a toggle written through any Prefs
+     * instance (e.g. the settings screen's).
+     */
+    private val _reduceMotion = MutableStateFlow(reduceMotion)
+    val reduceMotionFlow: StateFlow<Boolean> = _reduceMotion.asStateFlow()
+
+    private val prefsListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == "host") _host.value = host
+            when (key) {
+                "host" -> _host.value = host
+                "reduceMotion" -> _reduceMotion.value = reduceMotion
+            }
         }
 
     init {
-        sp.registerOnSharedPreferenceChangeListener(hostListener)
+        sp.registerOnSharedPreferenceChangeListener(prefsListener)
     }
 
     var host: String
@@ -134,6 +145,12 @@ class Prefs(context: Context) {
     var tailnetEnabled: Boolean
         get() = sp.getBoolean("tailnetEnabled", false)
         set(v) { sp.edit().putBoolean("tailnetEnabled", v).apply(); bumpSettings() }
+
+    /** In-app reduced-motion override (T7.0) — animations shrink to short
+     *  fades and loop animations stop, on top of the system setting. */
+    var reduceMotion: Boolean
+        get() = sp.getBoolean("reduceMotion", false)
+        set(v) { sp.edit().putBoolean("reduceMotion", v).apply(); bumpSettings() }
 
     /**
      * W8.3: model name for `devin acp`'s policy-refusal fallback

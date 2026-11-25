@@ -1,11 +1,10 @@
 package com.devingo.app.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -99,11 +98,20 @@ fun AppShell(vm: ChatViewModel, prefs: Prefs) {
 
     // Keyed on the boolean, not the page — a Chat(A)→Chat(B) session switch
     // must rebind the store WITHOUT a transition recreating the chat tree.
+    //
+    // M11: the navigation reads as travel. Pushing onto Chat, the new page
+    // slides in from the right edge (a quarter width — a nudge, not a
+    // full-width flyover) while Home recedes a tenth to the left; popping
+    // back is the exact inverse, so the two directions never confuse.
+    val motion = LocalMotion.current
     AnimatedContent(
         targetState = page is Page.Chat,
         transitionSpec = {
-            (fadeIn(tween(220)) + scaleIn(initialScale = 0.98f)) togetherWith
-                (fadeOut(tween(150)) + scaleOut(targetScale = 0.98f))
+            val pushIn = slideInHorizontally(motion.slow()) { it / 4 } + fadeIn(motion.enter())
+            val pushOut = slideOutHorizontally(motion.slow()) { -it / 10 } + fadeOut(motion.exit())
+            val popIn = slideInHorizontally(motion.slow()) { -it / 10 } + fadeIn(motion.enter())
+            val popOut = slideOutHorizontally(motion.slow()) { it / 4 } + fadeOut(motion.exit())
+            if (targetState) pushIn togetherWith pushOut else popIn togetherWith popOut
         },
         label = "page",
         modifier = Modifier.fillMaxSize(),

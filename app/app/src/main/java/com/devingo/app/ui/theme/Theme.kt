@@ -7,14 +7,18 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.devingo.app.Prefs
 import com.devingo.app.ui.LocalMotion
 import com.devingo.app.ui.MotionScheme
-import com.devingo.app.ui.isReducedMotion
+import com.devingo.app.ui.rememberSystemReducedMotion
 
 // DevinGo v2 mirrors Devin's own Android app: a light-only neutral palette
 // sampled from the reference screenshots. Primary actions are black; the
@@ -117,7 +121,16 @@ private val DevinGoTypography = Typography().let { base ->
 fun DevinGoTheme(content: @Composable () -> Unit) {
     // MaterialTheme's MotionScheme type is Kotlin-internal in material3
     // 1.4.0, so the app's own motion language rides LocalMotion instead.
-    val reduced = isReducedMotion()
+    //
+    // Reduced motion = the system's animator/transition scale at zero
+    // (observed live, no restart needed) OR the in-app toggle. The theme's
+    // own Prefs reads the same SharedPreferences; its flow mirror stays in
+    // sync with writes through any instance, so the toggle applies live.
+    val systemReduced by rememberSystemReducedMotion()
+    val context = LocalContext.current
+    val prefs = remember { Prefs(context.applicationContext) }
+    val prefReduced by prefs.reduceMotionFlow.collectAsState()
+    val reduced = systemReduced || prefReduced
     val motion = remember(reduced) { MotionScheme(reduced) }
     CompositionLocalProvider(LocalMotion provides motion) {
         MaterialTheme(

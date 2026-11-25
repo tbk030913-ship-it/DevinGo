@@ -9,11 +9,6 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -383,7 +378,7 @@ fun SettingsScreen(
             SectionHeader("后台保活", Modifier.padding(start = 20.dp))
             SettingRow(
                 "保持后台连接",
-                subtitle = "会话打开时以前台服务保持 WebSocket 连接",
+                subtitle = "会话打开时以前台服务保持 WebSocket 连接，会增加耗电",
                 onClick = null,
                 trailing = {
                     DevinSwitch(
@@ -478,6 +473,21 @@ fun SettingsScreen(
                         )
                         else -> SettingValue("去开启")
                     }
+                },
+            )
+
+            // ---- 外观 -------------------------------------------------------------
+            SectionHeader("外观", Modifier.padding(start = 20.dp))
+            val reduceMotion by prefs.reduceMotionFlow.collectAsState()
+            SettingRow(
+                "减少动态效果",
+                subtitle = "动画简化为淡入淡出；系统动画缩放关闭时自动生效",
+                onClick = null,
+                trailing = {
+                    DevinSwitch(
+                        checked = reduceMotion,
+                        onCheckedChange = { prefs.reduceMotion = it },
+                    )
                 },
             )
 
