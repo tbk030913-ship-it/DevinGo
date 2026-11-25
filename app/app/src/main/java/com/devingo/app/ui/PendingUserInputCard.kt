@@ -1,14 +1,9 @@
 package com.devingo.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -37,7 +32,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,7 +42,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -92,18 +85,27 @@ fun PendingUserInputCard(
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }
     }
+    val motion = LocalMotion.current
     AnimatedVisibility(
         visible = pending != null,
         modifier = modifier.fillMaxWidth(),
-        enter = slideInVertically(
-            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        ) { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        enter = motion.bottomCardIn(),
+        exit = motion.bottomCardOut(),
     ) {
-        // Resolve with the rendered card's identity — the exit-animation
-        // ghost must not answer a newly pushed head.
-        lastPending?.let { p ->
-            PendingUserInputCardContent(p, running, { onResolve(p, it) }, onStop)
+        // M5: consecutive elicitations (A→B with no null in between)
+        // cross-swap instead of snapping. Keyed by the pending object —
+        // every request carries a unique completion — so each side of the
+        // transition renders its own card.
+        lastPending?.let { lp ->
+            AnimatedContent(
+                targetState = lp,
+                transitionSpec = { motion.swap() },
+                label = "elicitationSwap",
+            ) { p ->
+                // Resolve with the rendered card's identity — the
+                // exit-animation ghost must not answer a newly pushed head.
+                PendingUserInputCardContent(p, running, { onResolve(p, it) }, onStop)
+            }
         }
     }
 }
@@ -403,7 +405,10 @@ private fun OptionRow(
             .clip(RoundedCornerShape(10.dp))
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(color = cs.surfaceContainer, bounded = true),
+                // M20: the theme ripple replaces the near-invisible
+                // surfaceContainer one. (No pressScale: a toggle row's
+                // feedback is the checkbox/radio state itself.)
+                indication = LocalIndication.current,
                 onClick = onClick,
             )
             .padding(horizontal = 4.dp),

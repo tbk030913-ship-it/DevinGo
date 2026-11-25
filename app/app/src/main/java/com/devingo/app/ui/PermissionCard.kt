@@ -1,14 +1,8 @@
 package com.devingo.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -34,7 +28,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.ripple
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,7 +56,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ChevronDown
+import me.rerere.hugeicons.stroke.ChevronRight
 import me.rerere.hugeicons.stroke.File01
 
 private val prettyJson = Json { prettyPrint = true }
@@ -88,15 +82,26 @@ fun PermissionCard(
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         }
     }
+    val motion = LocalMotion.current
     AnimatedVisibility(
         visible = pending != null,
         modifier = modifier.fillMaxWidth(),
-        enter = slideInVertically(
-            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        ) { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        enter = motion.bottomCardIn(),
+        exit = motion.bottomCardOut(),
     ) {
-        lastPending?.let { PermissionCardContent(it, onResolve) }
+        // M5: consecutive requests (A→B with no null in between) cross-swap
+        // instead of snapping. Keyed by the pending object itself — every
+        // request carries a unique completion, so objects never collide —
+        // which lets each side of the transition render its own card.
+        lastPending?.let { lp ->
+            AnimatedContent(
+                targetState = lp,
+                transitionSpec = { motion.swap() },
+                label = "permissionSwap",
+            ) { p ->
+                PermissionCardContent(p, onResolve)
+            }
+        }
     }
 }
 
@@ -112,9 +117,15 @@ private fun PermissionCardContent(
     val landscape = config.screenWidthDp > config.screenHeightDp
     // Card caps at half the window, 65% in landscape; body scrolls inside.
     val cardMax = (config.screenHeightDp * if (landscape) 0.65 else 0.5).dp
-    var showDetails by remember { mutableStateOf(false) }
+    // M5: expansion state keys on the request — the next card never
+    // inherits this card's unfolded details.
+    var showDetails by remember(p.requestId) { mutableStateOf(false) }
+    val motion = LocalMotion.current
+    // M23: disclosure chevrons everywhere rotate a right-pointing base
+    // glyph 0→90° on the fast spring.
     val detailsRotation by animateFloatAsState(
-        targetValue = if (showDetails) 0f else -90f,
+        targetValue = if (showDetails) 90f else 0f,
+        animationSpec = motion.fast(),
         label = "permissionDetails",
     )
 
@@ -188,8 +199,12 @@ private fun PermissionCardContent(
                         rotation = detailsRotation,
                         onToggle = { showDetails = !showDetails },
                     )
-                    Column(Modifier.animateContentSize()) {
-                        if (showDetails) {
+                    AnimatedVisibility(
+                        visible = showDetails,
+                        enter = motion.expandIn(),
+                        exit = motion.collapseOut(),
+                    ) {
+                        Column {
                             paths.forEach { PathRow(it) }
                             p.toolCall.rawInput?.let { RawJsonBlock(it) }
                         }
@@ -277,10 +292,13 @@ private fun PermissionOptionRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
+            // M20: the primary taps of the card spring in on press; the
+            // theme ripple replaces the near-invisible surfaceContainer one.
+            .pressScale(interaction)
             .clip(RoundedCornerShape(12.dp))
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(color = cs.surfaceContainer, bounded = true),
+                indication = LocalIndication.current,
                 onClick = onClick,
             )
             .padding(horizontal = 8.dp),
@@ -327,7 +345,7 @@ private fun DetailsToggle(
             color = cs.onSurfaceVariant,
         )
         Icon(
-            HugeIcons.ChevronDown, if (expanded) "收起详情" else "展开详情",
+            HugeIcons.ChevronRight, if (expanded) "收起详情" else "展开详情",
             modifier = Modifier
                 .size(14.dp)
                 .graphicsLayer { rotationZ = rotation },

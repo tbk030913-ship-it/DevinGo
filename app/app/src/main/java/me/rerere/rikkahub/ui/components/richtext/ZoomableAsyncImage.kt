@@ -17,6 +17,7 @@ import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.request.placeholder
 import com.devingo.app.R
+import com.devingo.app.ui.isReducedMotion
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
@@ -46,7 +47,9 @@ fun ZoomableAsyncImage(
         model = coilModel,
         contentDescription = contentDescription,
         modifier = modifier
-            .shimmer(isLoading = loading)
+            // T7.0: loop animations stop under reduced motion; the
+            // placeholder simply stays put while the image loads.
+            .shimmer(isLoading = loading && !isReducedMotion())
             .clickable {
                 showImageViewer = true
             },

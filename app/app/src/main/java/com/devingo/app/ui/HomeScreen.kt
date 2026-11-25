@@ -2,11 +2,10 @@ package com.devingo.app.ui
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -140,6 +139,7 @@ internal fun HomeScreen(
     val ui by vm.ui.collectAsState()
     val scope = rememberCoroutineScope()
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
 
     var sessionsLoading by remember { mutableStateOf(false) }
     var sessionsError by remember { mutableStateOf<String?>(null) }
@@ -452,7 +452,7 @@ internal fun HomeScreen(
             AnimatedContent(
                 targetState = state,
                 transitionSpec = {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                    fadeIn(motion.enter()) togetherWith fadeOut(motion.exit())
                 },
                 label = "homeState",
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -493,7 +493,7 @@ internal fun HomeScreen(
                                             if (drawerMode) onNewSessionCwd(group.cwd)
                                             else startConnect(null, group.cwd)
                                         },
-                                        modifier = Modifier.animateItem(),
+                                        modifier = homeListItem(motion),
                                     )
                                 }
                                 if (expanded) {
@@ -542,17 +542,7 @@ internal fun HomeScreen(
                                                 },
                                                 excerpt = sess.excerpts.firstOrNull(),
                                                 highlightQuery = homeState.query,
-                                                modifier = Modifier.animateItem(
-                                                    fadeInSpec = tween(180),
-                                                    placementSpec =
-                                                        androidx.compose.animation.core
-                                                            .spring(
-                                                                stiffness = androidx.compose
-                                                                    .animation.core
-                                                                    .Spring.StiffnessMediumLow,
-                                                            ),
-                                                    fadeOutSpec = tween(120),
-                                                ),
+                                                modifier = homeListItem(motion),
                                             )
                                         }
                                     }
@@ -567,7 +557,7 @@ internal fun HomeScreen(
                                                 onClick = {
                                                     showAllGroups = showAllGroups + group.key
                                                 },
-                                                modifier = Modifier.animateItem(),
+                                                modifier = homeListItem(motion),
                                             )
                                         }
                                     }
@@ -695,11 +685,12 @@ internal fun HomeScreen(
                 },
             )
         }
-        // Settings page slides over Home.
+        // Settings pushes over Home — the same horizontal travel as the
+        // Home↔Chat push, never a full-height slide (M11).
         AnimatedVisibility(
             visible = settingsOpen,
-            enter = androidx.compose.animation.slideInVertically { it } + fadeIn(),
-            exit = androidx.compose.animation.slideOutVertically { it } + fadeOut(),
+            enter = slideInHorizontally(motion.slow()) { it / 4 } + fadeIn(motion.enter()),
+            exit = slideOutHorizontally(motion.slow()) { it / 4 } + fadeOut(motion.exit()),
         ) {
             SettingsScreen(
                 vm = vm,
@@ -712,6 +703,20 @@ internal fun HomeScreen(
 }
 
 // ---- header -----------------------------------------------------------------------
+
+/**
+ * M23: one `animateItem` spec set for every row of the session list —
+ * group headers, session rows and "更多" rows all move in the same
+ * language (token springs, never the medium-low default mix).
+ */
+private fun androidx.compose.foundation.lazy.LazyItemScope.homeListItem(
+    motion: MotionScheme,
+): Modifier = Modifier.animateItem(
+    fadeInSpec = motion.enter(),
+    placementSpec = motion.spatial(),
+    fadeOutSpec = motion.exit(),
+)
+
 
 @Composable
 private fun HomeHeader(
@@ -810,10 +815,11 @@ private fun HomeHeader(
                 )
             }
         }
+        val motion = LocalMotion.current
         AnimatedVisibility(
             visible = searchOpen,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = motion.expandIn(),
+            exit = motion.collapseOut(),
         ) {
             OutlinedTextField(
                 value = query,

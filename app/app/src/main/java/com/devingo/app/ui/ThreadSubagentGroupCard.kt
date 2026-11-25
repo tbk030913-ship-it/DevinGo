@@ -1,12 +1,7 @@
 package com.devingo.app.ui
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -83,19 +79,21 @@ internal fun ThreadSubagentGroupCard(
     // failed, else the muted default (t3's adaptive-sky/rose swap).
     val anyLive = subagents.any { it.live }
     val anyFailed = subagents.any { it.status == "failed" }
+    val motion = LocalMotion.current
     val summaryColor by animateColorAsState(
         targetValue = when {
             anyLive -> DevinGoColors.statusSky
             anyFailed -> DevinGoColors.statusRose
             else -> cs.onSurfaceVariant
         },
+        animationSpec = motion.enter(),
         label = "subagentSummaryColor",
     )
     Column(modifier.fillMaxWidth()) {
         if (grouped) {
             val chevronRot by animateFloatAsState(
                 targetValue = if (expanded) 90f else 0f,
-                animationSpec = tween(200),
+                animationSpec = motion.fast(),
                 label = "subagentChevron",
             )
             Row(
@@ -332,28 +330,16 @@ private fun SubagentStatusCircle(agent: Subagent, modifier: Modifier = Modifier)
 /** The breathing 8dp status dot — sky working, emerald done, rose failed. */
 @Composable
 internal fun SubagentStatusDot(tone: String, breathing: Boolean) {
-    val alpha = if (breathing && !isReducedMotion()) {
-        val t = rememberInfiniteTransition(label = "subagentDot")
-        val a by t.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(900),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "subagentDotAlpha",
-        )
-        a
-    } else {
-        1f
-    }
+    // One pulse implementation across the app (T3.6): alpha breathes via
+    // rememberPulseAlpha and is read in the draw phase — no per-frame
+    // recomposition, no infinite transition, reduced motion handled
+    // centrally.
+    val alpha = rememberPulseAlpha(breathing)
+    val color = subagentToneColor(tone)
     Box(
         Modifier
             .size(8.dp)
-            .background(
-                subagentToneColor(tone).copy(alpha = alpha),
-                CircleShape,
-            ),
+            .drawBehind { drawCircle(color, alpha = alpha.value) },
     )
 }
 

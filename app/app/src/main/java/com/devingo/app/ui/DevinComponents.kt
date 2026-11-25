@@ -1,11 +1,6 @@
 package com.devingo.app.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -50,6 +45,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -83,6 +79,12 @@ import kotlin.math.sin
  * 36x4dp drag handle, and a 64dp header row with a white close circle at the
  * start and the title centered across the full row. Dismissal always runs
  * through [sheetState.hide] first so the sheet slides out.
+ *
+ * [closeSignal] lets the parent close the sheet *through* the slide-out
+ * instead of dropping it from composition (M7): increment it (any change
+ * of the value signals one close request) and the sheet hides itself, then
+ * fires [onDismiss] — the parent removes it there, never before. Defaults
+ * to 0 = never signaled, so existing callers behave exactly as before.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -92,24 +94,26 @@ fun DevinSheet(
     modifier: Modifier = Modifier,
     halfExpanded: Boolean = false,
     scrollContent: Boolean = false,
+    closeSignal: Int = 0,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = !halfExpanded)
     val scope = rememberCoroutineScope()
-    val dismiss = {
+    val dismiss: () -> Unit = {
         scope.launch {
             sheetState.hide()
             onDismiss()
         }
     }
+    // Parent-requested close: the first composition is not a signal, only
+    // later changes are — remember the value the sheet opened with.
+    val initialSignal = remember { closeSignal }
+    LaunchedEffect(closeSignal) {
+        if (closeSignal != initialSignal) dismiss()
+    }
     ModalBottomSheet(
-        onDismissRequest = {
-            scope.launch {
-                sheetState.hide()
-                onDismiss()
-            }
-        },
+        onDismissRequest = dismiss,
         sheetState = sheetState,
         modifier = modifier,
         containerColor = cs.surfaceContainerLow,
@@ -147,12 +151,7 @@ fun DevinSheet(
                 )
                 val closeInteraction = remember { MutableInteractionSource() }
                 Surface(
-                    onClick = {
-                        scope.launch {
-                            sheetState.hide()
-                            onDismiss()
-                        }
-                    },
+                    onClick = dismiss,
                     interactionSource = closeInteraction,
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -273,9 +272,10 @@ private fun PillButton(
             Modifier.fillMaxWidth().height(48.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val motion = LocalMotion.current
             AnimatedContent(
                 targetState = loading,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                transitionSpec = { motion.swap() },
                 label = "pillLoading",
             ) { isLoading ->
                 Row(

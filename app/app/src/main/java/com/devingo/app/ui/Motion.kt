@@ -99,6 +99,18 @@ class MotionScheme(val reduced: Boolean) {
     fun sinkOut(): ExitTransition =
         slideOutVertically(spatial()) { it / 4 } + fadeOut(exit())
 
+    /**
+     * Cards pinned above the composer (permission / question / secret):
+     * the transcript makes room as the card grows upward from its bottom
+     * edge — the layout never jumps ahead of the animation — while the
+     * card itself rises the last few dp into place. Exit is symmetric.
+     */
+    fun bottomCardIn(): EnterTransition =
+        expandVertically(spatial(), expandFrom = Alignment.Bottom) + riseIn()
+
+    fun bottomCardOut(): ExitTransition =
+        shrinkVertically(spatial(), shrinkTowards = Alignment.Bottom) + sinkOut()
+
     /** Banners hanging from the top edge. */
     fun dropIn(): EnterTransition =
         expandVertically(spatial(), expandFrom = Alignment.Top) +

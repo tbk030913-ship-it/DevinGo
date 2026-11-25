@@ -2,7 +2,6 @@ package com.devingo.app.ui
 
 import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -69,7 +68,7 @@ import com.devingo.app.acp.AgentType
 import com.devingo.app.acp.SessionExcerpt
 import com.devingo.app.ui.theme.DevinGoColors
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ChevronDown
+import me.rerere.hugeicons.stroke.ChevronRight
 import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.SlidersHorizontal
@@ -92,9 +91,11 @@ internal fun ProjectGroupHeader(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    // M23: disclosure chevrons everywhere rotate a right-pointing base
+    // glyph 0→90° on the fast spring.
     val rotation by animateFloatAsState(
-        targetValue = if (expanded) 0f else -90f,
-        animationSpec = tween(200),
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = LocalMotion.current.fast(),
         label = "groupChevron",
     )
     Row(
@@ -126,7 +127,7 @@ internal fun ProjectGroupHeader(
             )
             Spacer(Modifier.width(4.dp))
             Icon(
-                HugeIcons.ChevronDown, null,
+                HugeIcons.ChevronRight, null,
                 modifier = Modifier
                     .size(14.dp)
                     .graphicsLayer { rotationZ = rotation },

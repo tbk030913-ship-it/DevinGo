@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import androidx.compose.animation.AnimatedVisibility
+import com.devingo.app.ui.LocalMotion
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -147,7 +148,10 @@ object MaterialMarkdownDefaults {
     ) {
         // 流式输出中 open 属性可能后到；只在它变化时重新初始化状态。
         var expanded by rememberSaveable(block.open) { mutableStateOf(block.open) }
-        val rotation by animateFloatAsState(if (expanded) 90f else 0f)
+        // M23: disclosure motion comes from the app's one motion language —
+        // fast spring on the chevron, expand/collapse tokens on the body.
+        val motion = LocalMotion.current
+        val rotation by animateFloatAsState(if (expanded) 90f else 0f, animationSpec = motion.fast())
         Column(modifier) {
             Row(
                 modifier = Modifier
@@ -166,7 +170,7 @@ object MaterialMarkdownDefaults {
                     summary()
                 }
             }
-            AnimatedVisibility(visible = expanded) {
+            AnimatedVisibility(visible = expanded, enter = motion.expandIn(), exit = motion.collapseOut()) {
                 Column(Modifier.padding(start = 22.dp, top = 6.dp)) {
                     content()
                 }
