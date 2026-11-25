@@ -96,7 +96,11 @@ fun ChatScreen(
     // Row model + streaming tail arrive prebuilt — no rebuild on the
     // main thread when a chunk lands.
     val model by vm.transcript.collectAsState()
-    val tail by vm.streamingTail.collectAsState()
+    // T3.1: kept as a State and passed down unread — collecting `.value`
+    // here would recompose the whole page on every streamed chunk. The
+    // one event-driven read (preview-port scan) happens inside a click
+    // handler, which never subscribes.
+    val tailState = vm.streamingTail.collectAsState()
     val queuedPrompts by vm.queuedPrompts.collectAsState()
     val editingQueuedId by vm.editingQueuedId.collectAsState()
     val revertSteps by vm.revertSteps.collectAsState()
@@ -150,7 +154,9 @@ fun ChatScreen(
     // the transcript mentions (N6.4).
     var previewPort by remember(ui.sessionId) { mutableStateOf<Int?>(null) }
     // Per-turn inline work-log expansion; survives scrolling via the map.
-    val expandedWork = remember(ui.sessionId) { mutableStateMapOf<Long, Boolean>() }
+    // T3.8: keyed by the turn's replay-stable user-text key — item ids
+    // regenerate on a session/load replay and used to drop every expansion.
+    val expandedWork = remember(ui.sessionId) { mutableStateMapOf<String, Boolean>() }
     // A7.4: the capsule opens the list sheet; a work-log/capsule row opens
     // the agent's detail sheet. Both keyed by session — a switch drops them.
     var subagentListOpen by remember(ui.sessionId) { mutableStateOf(false) }
@@ -205,12 +211,17 @@ fun ChatScreen(
         }
     }
     // Auto-scroll only on a NEW user message (spec §P — no per-chunk scroll).
+    // T3.8: a session/load replay regenerates every item id, so lastUserId
+    // "changes" without anything new arriving — replayed items must not
+    // yank the list back to the bottom.
     var lastUserId by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(model.lastUserId) {
         val id = model.lastUserId
         if (id != null && id != lastUserId) {
             lastUserId = id
-            listState.animateScrollToItem(0)
+            if (model.itemById[id]?.isReplay != true) {
+                listState.animateScrollToItem(0)
+            }
         }
     }
     val contextFrac = if (ui.contextSize > 0) {
@@ -261,7 +272,8 @@ fun ChatScreen(
                     }
                 },
             onOpenPreview = {
-                previewPort = detectPreviewPort(model, tail)
+                // Click-time read — not a composition subscription (T3.1).
+                previewPort = detectPreviewPort(model, tailState.value)
                 previewOpen = true
             },
             // M9.1: 重命名 (cap-gated) + 分享 / 导出 Markdown.
@@ -322,7 +334,7 @@ fun ChatScreen(
             } else {
                 Transcript(
                     model = model,
-                    tail = tail,
+                    tail = tailState,
                     ui = ui,
                     pendingPermission = pendingPermission,
                     pendingElicitation = pendingElicitation,
