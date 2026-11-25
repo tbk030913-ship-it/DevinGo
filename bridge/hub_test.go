@@ -35,6 +35,8 @@ type rpcMsg = map[string]any
 //	session/new  -> sessionId S001, S002, ... (counter)
 //	session/load -> two replay updates for params.sessionId, then result;
 //	                testSlowFail waits 700ms before erroring (load queueing);
+//	                testVerySlowFail waits 2s before erroring (mid-load attach tests);
+//	                testLoadPerm also raises a permission inside the replay window;
 //	                testHangLoad emits replay-1 then never answers (mid-load death)
 //	session/prompt -> three chunk updates; "PERM" in the prompt text also
 //	                emits session/request_permission with devin-side id 910,
@@ -193,6 +195,16 @@ func main() {
 			respond(id, res)
 		case "session/load":
 			notifyUpdate(sid, "replay-1")
+			if params["testLoadPerm"] == true {
+				// An approval born inside the optimistic replay window: it is
+				// loader-private until commit and must be re-sent, not journaled,
+				// if the load rolls back while still unanswered.
+				send(rpc{"jsonrpc": "2.0", "id": 912, "method": "session/request_permission", "params": rpc{
+					"sessionId": sid,
+					"toolCall":  rpc{"toolCallId": "tc-load", "title": "load-time approval"},
+					"options":   []any{rpc{"optionId": "o1", "name": "Allow"}, rpc{"optionId": "o2", "name": "Deny"}},
+				}})
+			}
 			if params["testHangLoad"] == true {
 				// Half a replay, then silence: procDied must settle this as a
 				// failed load instead of leaving the optimistic epoch open.
@@ -202,7 +214,10 @@ func main() {
 			if params["testSlowFail"] == true {
 				time.Sleep(700 * time.Millisecond)
 			}
-			if params["testFail"] == true || params["testSlowFail"] == true {
+			if params["testVerySlowFail"] == true {
+				time.Sleep(2 * time.Second)
+			}
+			if params["testFail"] == true || params["testSlowFail"] == true || params["testVerySlowFail"] == true {
 				send(rpc{"jsonrpc": "2.0", "id": id, "error": rpc{"code": -32000, "message": "scripted load failure"}})
 				break
 			}
@@ -1813,8 +1828,10 @@ func TestLoadResetJournalEpoch(t *testing.T) {
 }
 
 // A failed re-load must not strand the session on the optimistic empty
-// epoch: the pre-reset journal, byte accounting, next seq and epoch all
-// roll back before the failure itself is journaled.
+// epoch: the pre-reset journal, byte accounting and epoch roll back before
+// the failure itself is journaled. nextSeq deliberately does NOT rewind —
+// optimistic replay frames may already have reached a client, so their seqs
+// stay burned as holes rather than being reused.
 func TestFailedSessionLoadRestoresJournalEpoch(t *testing.T) {
 	setupHub(t, fakeDevin(t))
 	srv := newTestServer(t)
@@ -1879,10 +1896,11 @@ func TestFailedSessionLoadRestoresJournalEpoch(t *testing.T) {
 	if replays != 0 {
 		t.Fatalf("failed load left %d replay frames in the restored journal", replays)
 	}
-	// Exactly two new entries follow the rollback: the resync marker and
-	// the failed load response. Their seqs start at the pre-load high-water.
-	if nextSeqAfter != nextSeqBefore+2 {
-		t.Fatalf("nextSeq = %d, want rollback high-water %d plus resync+response",
+	// The two replay notifications burned two seqs before the rollback. The
+	// resync marker and failed load response must continue above that optimistic
+	// high-water — never reuse a seq a client may already have consumed.
+	if nextSeqAfter != nextSeqBefore+4 {
+		t.Fatalf("nextSeq = %d, want optimistic high-water %d plus resync+response",
 			nextSeqAfter, nextSeqBefore+2)
 	}
 
@@ -1910,6 +1928,515 @@ func TestFailedSessionLoadRestoresJournalEpoch(t *testing.T) {
 	}
 	if sawReplay {
 		t.Fatal("attach after failed load replayed the failed load's partial history")
+	}
+}
+
+// A permission answered inside the failed load's window is a canonical hub
+// fact, not part of devin's discarded replay: rollback must keep its
+// permission_resolved entry after the pre-existing request. Dropping it
+// would replay the open request without any resolution — a ghost approval
+// no client can answer.
+func TestFailedLoadRollbackPreservesPermissionResolution(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "PERM"}},
+	})
+	perm := a.awaitMethod(t, "session/request_permission", 20*time.Second)
+	a.awaitID(t, 9, 20*time.Second)
+	a.drain(250 * time.Millisecond)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	snapNext := s.nextSeq
+	bridgeHub.mu.Unlock()
+
+	b := dialClient(t, srv)
+	b.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testSlowFail": true,
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readStats(t, stats), `"testSlowFail":true`) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), `"testSlowFail":true`) {
+		t.Fatalf("slow load never reached devin:\n%s", readStats(t, stats))
+	}
+
+	// Resolve the pre-load permission while the optimistic replay transaction
+	// is still open. The fake devin is asleep inside the load, but the bridge
+	// resolves its runtime pending entry immediately.
+	a.send(t, rpcMsg{"jsonrpc": "2.0", "id": perm["id"], "result": rpcMsg{
+		"outcome": rpcMsg{"outcome": "selected", "optionId": "o1"},
+	}})
+	deadline = time.Now().Add(5 * time.Second)
+	resolutionJournaled := false
+	for time.Now().Before(deadline) && !resolutionJournaled {
+		bridgeHub.mu.Lock()
+		for _, e := range bridgeHub.sessions[sid].journal {
+			if e.seq >= snapNext && bytes.Contains(e.frame, []byte("_devingo/permission_resolved")) {
+				resolutionJournaled = true
+				break
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if !resolutionJournaled {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	if !resolutionJournaled {
+		t.Fatal("permission_resolved was not journaled inside the load window")
+	}
+
+	resp := b.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("scripted load failure did not error: %v", resp)
+	}
+
+	bridgeHub.mu.Lock()
+	s = bridgeHub.sessions[sid]
+	reqIdx, resolvedIdx := -1, -1
+	var resolvedSeq uint64
+	replays := 0
+	for i, e := range s.journal {
+		if bytes.Contains(e.frame, []byte("session/request_permission")) {
+			reqIdx = i
+		}
+		if bytes.Contains(e.frame, []byte("_devingo/permission_resolved")) {
+			resolvedIdx = i
+			resolvedSeq = e.seq
+		}
+		if bytes.Contains(e.frame, []byte("replay-1")) {
+			replays++
+		}
+	}
+	bridgeHub.mu.Unlock()
+	if reqIdx < 0 {
+		t.Fatal("pre-load permission request missing after rollback")
+	}
+	if resolvedIdx < 0 {
+		t.Fatal("permission_resolved from the load window missing after rollback")
+	}
+	if resolvedIdx < reqIdx {
+		t.Fatalf("permission_resolved index %d precedes request index %d", resolvedIdx, reqIdx)
+	}
+	if resolvedSeq < snapNext {
+		t.Fatalf("permission_resolved seq = %d, want preserved load-window seq >= %d", resolvedSeq, snapNext)
+	}
+	if replays != 0 {
+		t.Fatalf("failed load left %d replay frames in the restored journal", replays)
+	}
+
+	// A fresh replay therefore carries the request followed by its resolution;
+	// no unanswered ghost approval is reborn from the old journal entry.
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	att := mustAttachResult(t, c, 1)
+	lastSeq := uint64(att["lastSeq"].(float64))
+	order := []string{}
+	for {
+		m := c.next(t, 10*time.Second)
+		if method, _ := m["method"].(string); method == "session/request_permission" ||
+			method == "_devingo/permission_resolved" {
+			order = append(order, method)
+		}
+		if seq, _ := m["_seq"].(float64); uint64(seq) >= lastSeq {
+			break
+		}
+	}
+	seenReq, seenResolved := -1, -1
+	for i, method := range order {
+		if method == "session/request_permission" && seenReq < 0 {
+			seenReq = i
+		}
+		if method == "_devingo/permission_resolved" && seenResolved < 0 {
+			seenResolved = i
+		}
+	}
+	if seenReq < 0 || seenResolved < 0 || seenResolved < seenReq {
+		t.Fatalf("attach replay permission order = %v, want request then resolution", order)
+	}
+}
+
+// Client responses produced inside the load window are canonical facts too:
+// their requester may already have consumed the seqed frame, so rollback must
+// keep the response entry rather than discarding it with devin's replay.
+func TestFailedLoadRollbackPreservesClientResponses(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	bridgeHub.mu.Lock()
+	snapNext := bridgeHub.sessions[sid].nextSeq
+	bridgeHub.mu.Unlock()
+
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testSlowFail": true,
+	})
+
+	c := dialClient(t, srv)
+	c.request(t, 20, "test/custom", rpcMsg{"sessionId": sid})
+	var internal int64
+	var p *devinProc
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && internal == 0 {
+		bridgeHub.mu.Lock()
+		for id, cr := range bridgeHub.pendingClient {
+			if cr.method == "test/custom" && cr.session != nil && cr.session.id == sid {
+				internal = id
+				p = cr.proc
+				break
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if internal == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if internal == 0 || p == nil {
+		t.Fatal("test/custom never registered as an in-flight session request")
+	}
+
+	// devin may answer independent requests out of order while the load replay
+	// is still open. Inject that response at the real demux boundary; the fake
+	// process's own later duplicate matches no pending id and is dropped.
+	wire, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": internal,
+		"result": map[string]any{"ok": true},
+	})
+	bridgeHub.onDevinLine(p, wire)
+	resp := c.awaitID(t, 20, 5*time.Second)
+	seqed, _ := resp["_seq"].(float64)
+	if seqed == 0 {
+		t.Fatalf("session-scoped response was not journaled before delivery: %v", resp)
+	}
+
+	loadResp := a.awaitID(t, 10, 20*time.Second)
+	if loadResp["error"] == nil {
+		t.Fatalf("scripted load failure did not error: %v", loadResp)
+	}
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	found := false
+	replays := 0
+	for _, e := range s.journal {
+		if e.kind == jResp && e.method == "test/custom" && e.seq == uint64(seqed) {
+			found = true
+		}
+		if bytes.Contains(e.frame, []byte("replay-1")) {
+			replays++
+		}
+	}
+	bridgeHub.mu.Unlock()
+	if !found {
+		t.Fatalf("rollback dropped the canonical test/custom response at seq %d", uint64(seqed))
+	}
+	if uint64(seqed) < snapNext {
+		t.Fatalf("test/custom response seq = %d, want load-window seq >= %d", uint64(seqed), snapNext)
+	}
+	if replays != 0 {
+		t.Fatalf("failed load left %d replay frames in the restored journal", replays)
+	}
+}
+
+// While a reset load transaction is open, attach clients must see only the
+// committed pre-load snapshot. The optimistic replay is the loader's private
+// stream until the transaction commits; exposing it lets a third client
+// consume seqs that a later rollback invalidates.
+func TestAttachDuringLoadSeesPreLoadSnapshot(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+	a.drain(250 * time.Millisecond)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	preLast := s.nextSeq - 1
+	p := bridgeHub.procs[""]
+	bridgeHub.mu.Unlock()
+
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testHangLoad": true,
+	})
+	replay := a.awaitMethod(t, "session/update", 20*time.Second)
+	if !strings.Contains(fmt.Sprint(replay["params"]), "replay-1") {
+		t.Fatalf("loader did not receive the optimistic replay first: %v", replay)
+	}
+
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	att := mustAttachResult(t, c, 1)
+	if got := uint64(att["lastSeq"].(float64)); got != preLast {
+		t.Fatalf("mid-load attach lastSeq = %d, want pre-load high-water %d", got, preLast)
+	}
+	sawChunk, sawReplay := false, false
+	for {
+		m := c.next(t, 10*time.Second)
+		text := fmt.Sprint(m["params"]) + fmt.Sprint(m["result"])
+		if strings.Contains(text, "chunk-1") {
+			sawChunk = true
+		}
+		if strings.Contains(text, "replay-1") {
+			sawReplay = true
+		}
+		if seq, _ := m["_seq"].(float64); uint64(seq) >= preLast {
+			break
+		}
+	}
+	if !sawChunk {
+		t.Fatal("mid-load attach did not replay the committed pre-load history")
+	}
+	if sawReplay {
+		t.Fatal("mid-load attach leaked the loader's optimistic replay")
+	}
+
+	// A cursor that only exists inside the optimistic high-water range is not
+	// serviceable from the visible snapshot either; attach must say needLoad
+	// instead of silently replaying a divergent empty tail.
+	optimisticSeqRaw, ok := replay["_seq"].(float64)
+	if !ok || optimisticSeqRaw == 0 {
+		t.Fatalf("loader replay frame missing its optimistic _seq: %v", replay)
+	}
+	optimisticSeq := uint64(optimisticSeqRaw)
+	d := dialClient(t, srv)
+	d.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": optimisticSeq})
+	optimisticCursor := mustAttachResult(t, d, 1)
+	if optimisticCursor["needLoad"] != true {
+		t.Fatalf("optimistic cursor attach did not fall back to load: %v", optimisticCursor)
+	}
+
+	killProcessTree(p.cmd)
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("hanging load did not settle after test cleanup kill: %v", resp)
+	}
+}
+
+// A permission born inside the optimistic load window is not part of the
+// pre-load snapshot a third client attaches to. If the load then fails while
+// that approval is still open, rollback drops its replay jReq entry but keeps
+// the runtime request; the next attach re-sends that request from its frame
+// copy, deliberately without a _seq.
+func TestLoadWindowPermissionHiddenThenReSentAfterRollback(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testVerySlowFail": true, "testLoadPerm": true,
+	})
+	optimistic := a.awaitMethod(t, "session/request_permission", 20*time.Second)
+	if seq, _ := optimistic["_seq"].(float64); seq == 0 {
+		t.Fatalf("load-window permission was not journaled for the loader: %v", optimistic)
+	}
+
+	// While the transaction is open, a non-loader attach sees only the
+	// committed snapshot: neither the permission nor its pending hint leaks.
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	mid := mustAttachResult(t, c, 1)
+	if mid["pendingPermission"] == true {
+		t.Fatalf("mid-load attach exposed hidden optimistic pending permission: %v", mid)
+	}
+	midLast := uint64(mid["lastSeq"].(float64))
+	for {
+		m := c.next(t, 10*time.Second)
+		if method, _ := m["method"].(string); method == "session/request_permission" {
+			t.Fatalf("mid-load attach leaked optimistic permission: %v", m)
+		}
+		if seq, _ := m["_seq"].(float64); uint64(seq) >= midLast {
+			break
+		}
+	}
+
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("scripted load failure did not error: %v", resp)
+	}
+
+	// Rollback discards the optimistic jReq. The still-open runtime request is
+	// therefore re-delivered to a fresh attach as an unseqed live approval copy.
+	d := dialClient(t, srv)
+	d.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	after := mustAttachResult(t, d, 1)
+	if after["pendingPermission"] != true {
+		t.Fatalf("post-rollback attach lost the still-open permission hint: %v", after)
+	}
+	afterLast := uint64(after["lastSeq"].(float64))
+	for {
+		m := d.next(t, 10*time.Second)
+		if method, _ := m["method"].(string); method == "session/request_permission" {
+			t.Fatalf("rolled-back permission replay retained a journaled copy: %v", m)
+		}
+		if seq, _ := m["_seq"].(float64); uint64(seq) >= afterLast {
+			break
+		}
+	}
+	resent := d.next(t, 10*time.Second)
+	if method, _ := resent["method"].(string); method != "session/request_permission" {
+		t.Fatalf("post-rollback attach did not re-send the open permission; got %v", resent)
+	}
+	if _, hasSeq := resent["_seq"]; hasSeq {
+		t.Fatalf("permission re-delivery must not carry a rollback-hole _seq: %v", resent)
+	}
+}
+
+// The attach result's optional reset signal is what lets a reconnecting
+// reset-aware client distinguish replacement backlog from an incremental
+// tail: it appears exactly when the requested cursor predates the visible
+// epoch, never on the first epoch or an in-epoch incremental attach.
+func TestAttachResultResetSignal(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	first := mustAttachResult(t, b, 1)
+	if first["reset"] == true {
+		t.Fatalf("first-epoch attach claimed reset: %v", first)
+	}
+	cursor := uint64(first["lastSeq"].(float64))
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+	a.request(t, 10, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	a.awaitID(t, 10, 20*time.Second)
+
+	bridgeHub.mu.Lock()
+	epochStart := bridgeHub.sessions[sid].epochStart
+	bridgeHub.mu.Unlock()
+	if cursor >= epochStart {
+		t.Fatalf("test setup: cursor %d is not before epochStart %d", cursor, epochStart)
+	}
+
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": cursor})
+	replacement := mustAttachResult(t, b, 2)
+	if replacement["reset"] != true {
+		t.Fatalf("pre-reset cursor attach missing reset:true: %v", replacement)
+	}
+	b.drain(250 * time.Millisecond)
+
+	// The recovery re-read starts at zero too; that zero is a replacement
+	// cursor here, unlike the first-epoch full attach above.
+	b.request(t, 4, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	zeroReplacement := mustAttachResult(t, b, 4)
+	if zeroReplacement["reset"] != true {
+		t.Fatalf("post-reset afterSeq=0 attach missing reset:true: %v", zeroReplacement)
+	}
+	b.drain(250 * time.Millisecond)
+
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": epochStart})
+	incremental := mustAttachResult(t, b, 3)
+	if incremental["reset"] == true {
+		t.Fatalf("in-epoch attach claimed reset: %v", incremental)
+	}
+}
+
+// Rollbacks leave deliberate seq holes. Pending-request replay coverage is an
+// exact-seq question, not an array-offset calculation: a hole must never pass
+// as coverage merely because an entry exists at that index.
+func TestHasEntryRequiresExactSeq(t *testing.T) {
+	s := &Session{journal: []journalEntry{{seq: 1}, {seq: 4}, {seq: 5}}}
+	for _, seq := range []uint64{1, 4, 5} {
+		if !s.hasEntry(seq) {
+			t.Fatalf("hasEntry(%d) = false, want true", seq)
+		}
+	}
+	for _, seq := range []uint64{0, 2, 3, 6} {
+		if s.hasEntry(seq) {
+			t.Fatalf("hasEntry(%d) = true for a hole/outside seq", seq)
+		}
+	}
+}
+
+// A session/load that never answers must still settle. The watchdog kills the
+// wedged process instead of locally forgetting the request, so procDied rolls
+// the transaction back exactly once and the serialized queue stops being wedged.
+func TestHungSessionLoadWatchdogSettlesAndRestartsQueue(t *testing.T) {
+	oldTTL := loadWatchdogTTL
+	loadWatchdogTTL = 200 * time.Millisecond
+	t.Cleanup(func() { loadWatchdogTTL = oldTTL })
+
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testHangLoad": true,
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(readStats(t, stats), `"testHangLoad":true`) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), `"testHangLoad":true`) {
+		t.Fatalf("hanging load never reached devin:\n%s", readStats(t, stats))
+	}
+
+	a.request(t, 11, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	deadline = time.Now().Add(2 * time.Second)
+	queued := false
+	for time.Now().Before(deadline) && !queued {
+		bridgeHub.mu.Lock()
+		s := bridgeHub.sessions[sid]
+		queued = s.loadActive && len(s.loadQueue) == 1
+		bridgeHub.mu.Unlock()
+		if !queued {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !queued {
+		t.Fatal("second load was not queued behind the hung load before the watchdog fired")
+	}
+
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("watchdog did not settle the hung load with an error: %v", resp)
+	}
+	resp = a.awaitID(t, 11, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("queued load did not settle after the watchdog kill: %v", resp)
+	}
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	active, queuedN, inflight := s.loadActive, len(s.loadQueue), s.inflight
+	snapshotOpen := s.loadSnapshot != nil
+	bridgeHub.mu.Unlock()
+	if active || queuedN != 0 || inflight != 0 || snapshotOpen {
+		t.Fatalf("watchdog left load state active=%v queued=%d inflight=%d snapshot=%v",
+			active, queuedN, inflight, snapshotOpen)
+	}
+
+	// The death is a recovery action, not a permanent wedge: the next load
+	// spawns a fresh devin process and executes normally.
+	a.request(t, 12, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	resp = a.awaitID(t, 12, 20*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("post-watchdog load did not execute on a fresh process: %v", resp["error"])
+	}
+	if n := countStats(t, stats, `"method":"session/load"`); n != 2 {
+		t.Fatalf("devin received %d dispatched loads, want hung load plus post-recovery load:\n%s",
+			n, readStats(t, stats))
 	}
 }
 
@@ -2058,9 +2585,11 @@ func TestProcDiedSettlesMidLoadAsFailure(t *testing.T) {
 	if replays != 0 {
 		t.Fatalf("mid-load death left %d partial replay frames in the journal", replays)
 	}
-	if nextSeqAfter != nextSeqBefore+2 {
-		t.Fatalf("nextSeq = %d, want rollback high-water %d plus resync+agent_dead",
-			nextSeqAfter, nextSeqBefore)
+	// replay-1 burned one optimistic seq before the process died; resync and
+	// agent_dead continue above it instead of reusing it after the rollback.
+	if nextSeqAfter != nextSeqBefore+3 {
+		t.Fatalf("nextSeq = %d, want optimistic high-water %d plus resync+agent_dead",
+			nextSeqAfter, nextSeqBefore+1)
 	}
 }
 

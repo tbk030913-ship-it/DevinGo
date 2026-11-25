@@ -142,6 +142,10 @@ type clientReq struct {
 	// write failure can otherwise both settle the same request and drive
 	// inflight/running negative.
 	flightReleased bool
+	// session/load only: watchdog for a devin process that stays alive but
+	// never completes the replay. Stopped by releaseFlightLocked; the timer
+	// re-validates the pending entry before killing anything.
+	loadTimer *time.Timer
 }
 
 type callResult struct {
@@ -154,14 +158,14 @@ type callResult struct {
 // sessionId'd traffic, and survives process death (devin persists sessions
 // agent-side — session/load re-hosts them).
 type Session struct {
-	id           string
-	running      int   // in-flight session/prompt count (a turn per request)
+	id            string
+	running       int   // in-flight session/prompt count (a turn per request)
 	turnStartedAt int64 // Unix ms when running last went 0 -> 1; 0 when idle.
-	                    // Kept across mid-turn prompt accruals (1 -> 2) so a
-	                    // reconnecting client times the turn from its real
-	                    // start, not from when it attached (C1 / T6.2).
-	inflight     int // in-flight session-scoped requests of any method
-	subs         map[*Client]bool
+	// Kept across mid-turn prompt accruals (1 -> 2) so a
+	// reconnecting client times the turn from its real
+	// start, not from when it attached (C1 / T6.2).
+	inflight int // in-flight session-scoped requests of any method
+	subs     map[*Client]bool
 	// One session/load at a time reaches devin; overlapping requests wait in
 	// loadQueue. loadActive is the transaction/audience window and survives
 	// the loader's disconnect — the agent-side replay cannot be un-started.
@@ -210,6 +214,12 @@ type Session struct {
 // watchdog's session/cancel before the hub synthesizes the failure. A var
 // so tests can shrink it; not a flag — the stall duration is the tunable.
 var stallCancelGrace = 60 * time.Second
+
+// loadWatchdogTTL bounds one serialized session/load. A devin process that
+// remains alive but never answers would otherwise keep the session's load
+// transaction (and every queued load) open forever. Tests shrink it; normal
+// loads are far below two minutes even on large transcripts.
+var loadWatchdogTTL = 2 * time.Minute
 
 // devinProc is one resident `devin acp` process. The "" profile is the
 // default process spawned on first demand; any other key (agentType +
@@ -940,6 +950,10 @@ func (h *Hub) releaseFlightLocked(cr *clientReq) flightRelease {
 		return flightRelease{}
 	}
 	cr.flightReleased = true
+	if cr.loadTimer != nil {
+		cr.loadTimer.Stop()
+		cr.loadTimer = nil
+	}
 	out := flightRelease{released: true}
 	s.inflight--
 	if cr.promptCounted {
@@ -1048,6 +1062,9 @@ func (h *Hub) prepareClientRequestLocked(
 		case "session/load":
 			s.loadActive = true
 			s.loaders[c]++
+			cr.loadTimer = time.AfterFunc(loadWatchdogTTL, func() {
+				h.loadWatchdog(internal, cr)
+			})
 			if len(s.journal) > 0 {
 				// Re-load of an already-journaled session: devin's replay
 				// IS the same history — appending it would double every
@@ -1101,6 +1118,31 @@ func (h *Hub) writeClientRequest(internal int64, cr *clientReq, wire []byte) {
 			h.pumpSessionLoadQueue(pump)
 		}
 	}
+}
+
+// loadWatchdog is the conservative recovery path for a devin process that is
+// still alive but never finishes session/load. It must not settle the request
+// locally: the wedged process could keep streaming replay afterwards and
+// pollute the journal. Killing the process lets the ordinary procDied path
+// settle the active load, roll back its transaction and pump the queue exactly
+// once. The pending-entry check also distinguishes this still-open load from a
+// timer that raced its normal response.
+func (h *Hub) loadWatchdog(internal int64, cr *clientReq) {
+	h.mu.Lock()
+	if h.pendingClient[internal] != cr || cr.session == nil ||
+		!cr.session.loadActive || cr.flightReleased {
+		h.mu.Unlock()
+		return
+	}
+	p := cr.proc
+	cmd := p.cmd
+	sid := cr.session.id
+	pid := p.pid
+	h.mu.Unlock()
+
+	log.Printf("session %s: session/load id %d unanswered for %s; killing wedged devin process (pid %d)",
+		sid, internal, loadWatchdogTTL, pid)
+	go killProcessTree(cmd)
 }
 
 // pumpSessionLoadQueue starts the oldest waiting load once the session's
@@ -1978,14 +2020,28 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		})))
 		return
 	}
+	// During an optimistic reset load the live journal is the loader's
+	// private transaction state. Attach clients instead see the committed
+	// pre-load snapshot: cursor validation, backlog and lastSeq all use that
+	// visible state. A cursor inside the optimistic high-water range is
+	// unserviceable from the snapshot (afterSeq >= visibleNextSeq below) and
+	// correctly falls back to needLoad rather than consuming entries rollback
+	// may invalidate.
+	visibleJournal := s.journal
+	visibleNextSeq := s.nextSeq
+	visibleEpochStart := s.epochStart
+	if snap := s.loadSnapshot; snap != nil {
+		visibleJournal = snap.journal
+		visibleNextSeq = snap.nextSeq
+		visibleEpochStart = snap.epochStart
+	}
+
 	// The client's cursor is unservable two ways: the journal no longer
-	// reaches back that far, or the cursor sits PAST the high-water mark.
-	// afterSeq >= nextSeq is unreachable within one epoch — every seq the
-	// client saw was journaled here — so it can only reference a dead
-	// journal: the session was evicted and lazily re-created (nextSeq
-	// restarted at 1), or the whole bridge restarted. Replaying nothing
-	// would diverge silently AND pin the client's live floor above the
-	// new epoch's seqs.
+	// reaches back that far, or the cursor sits PAST the visible high-water
+	// mark. afterSeq >= visibleNextSeq is unreachable within one visible epoch
+	// — every servable seq the client saw was journaled here — so it can only
+	// reference a dead/optimistic journal. Replaying nothing would diverge
+	// silently AND pin the client's live floor above the visible epoch's seqs.
 	// The reach-back floor is max(afterSeq+1, epochStart): a cursor from
 	// before the current epoch (T2.4 load reset) only needs the journal
 	// intact back to the epoch's first entry — the fresh epoch supersedes
@@ -1994,12 +2050,16 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	// epoch the floor degenerates to the cursor itself, the plain
 	// truncation check.
 	floor := afterSeq + 1
-	if s.epochStart > floor {
-		floor = s.epochStart
+	if visibleEpochStart > floor {
+		floor = visibleEpochStart
 	}
-	if s.earliestSeq() > floor || afterSeq >= s.nextSeq {
+	visibleEarliest := visibleNextSeq
+	if len(visibleJournal) > 0 {
+		visibleEarliest = visibleJournal[0].seq
+	}
+	if visibleEarliest > floor || afterSeq >= visibleNextSeq {
 		res := map[string]any{
-			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
+			"sessionId": sid, "needLoad": true, "lastSeq": visibleNextSeq - 1,
 			"running": s.running > 0,
 		}
 		if s.running > 0 {
@@ -2017,7 +2077,7 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	// subscribes it anyway.
 	if len(s.lastInfo) == 0 && s.loaders[c] == 0 {
 		res := map[string]any{
-			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
+			"sessionId": sid, "needLoad": true, "lastSeq": visibleNextSeq - 1,
 			"running": s.running > 0,
 		}
 		if s.running > 0 {
@@ -2035,12 +2095,27 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	if s.cwd == "" && cwd != "" {
 		s.cwd = cwd
 	}
+	pendingVisible := 0
+	for _, ar := range s.pending {
+		if s.loadSnapshot != nil && ar.seq >= s.loadSnapshot.nextSeq {
+			continue // hidden optimistic replay request
+		}
+		pendingVisible++
+	}
 	res := map[string]any{
 		"sessionId":         sid,
 		"needLoad":          false,
 		"running":           s.running > 0,
-		"lastSeq":           s.nextSeq - 1,
-		"pendingPermission": len(s.pending) > 0,
+		"lastSeq":           visibleNextSeq - 1,
+		"pendingPermission": pendingVisible > 0,
+	}
+	if visibleEpochStart > 1 && afterSeq < visibleEpochStart {
+		// Optional replacement signal (T2.4): the backlog below starts at the
+		// visible epoch boundary even though the cursor predates it, so the
+		// client must replace its transcript rather than append incrementally.
+		// epochStart 1 is the first epoch: afterSeq=0 is an ordinary full
+		// attach there, not a reset replacement.
+		res["reset"] = true
 	}
 	if s.running > 0 {
 		// Optional on the wire (C1): old bridges simply omit it, and old
@@ -2052,20 +2127,25 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	}
 	h.deliverLocked(c, resultFrameRaw(id, mustJSON(res)))
 	// Replay under the same lock so live events queue behind the backlog.
-	for _, e := range s.journal {
+	for _, e := range visibleJournal {
 		if e.seq <= afterSeq {
 			continue
 		}
 		h.deliverLocked(c, h.replayWireLocked(s, e))
 	}
 	// Still-open approvals the replay just covered are in the backlog
-	// already; the rest (older than afterSeq, or evicted from the ring)
-	// are re-sent from the request's own frame copy. They go WITHOUT a
-	// _seq: these are re-deliveries keyed by request id, not new journal
-	// events — a stale/low _seq would trip seq-dedup on the client and
-	// silently swallow a live permission.
+	// already; the rest (older than afterSeq, evicted from the ring, or in a
+	// rollback hole) are re-sent from the request's own frame copy. They go
+	// WITHOUT a _seq: these are re-deliveries keyed by request id, not new
+	// journal events — a stale/low _seq would trip seq-dedup on the client
+	// and silently swallow a live permission.
 	for _, ar := range s.pending {
-		if ar.seq <= afterSeq || !s.hasEntry(ar.seq) {
+		if s.loadSnapshot != nil && ar.seq >= s.loadSnapshot.nextSeq {
+			// Part of the hidden optimistic replay, not of the visible
+			// snapshot this client is attaching to.
+			continue
+		}
+		if ar.seq <= afterSeq || !journalHasEntry(visibleJournal, ar.seq) {
 			h.deliverLocked(c, ar.frame)
 		}
 	}
@@ -2130,8 +2210,14 @@ func (s *Session) earliestSeq() uint64 {
 
 // finishLoadResetLocked settles one serialized session/load transaction.
 // Success commits the optimistic epoch by dropping the snapshot; failure
-// rewinds every transactional field to the pre-load state. It reports whether
-// a reset epoch was committed.
+// restores the pre-load epoch and canonical journal while preserving facts
+// that genuinely happened inside the load window. It reports whether a reset
+// epoch was committed.
+//
+// nextSeq is deliberately NOT part of the rollback: optimistic replay frames
+// may already have been delivered to the loader, so their sequence numbers are
+// burned. The restored journal can therefore contain holes; those holes are
+// the tombstones of discarded replay entries and are never reused.
 func (s *Session) finishLoadResetLocked(success bool) bool {
 	snap := s.loadSnapshot
 	if snap == nil {
@@ -2141,21 +2227,62 @@ func (s *Session) finishLoadResetLocked(success bool) bool {
 		s.loadSnapshot = nil
 		return true
 	}
-	s.journal = snap.journal
+
+	// Everything in the optimistic journal sits at seq >= snap.nextSeq. Keep
+	// only entries whose meaning is independent of the discarded replay:
+	//   - jResp: real responses to client requests (the requester may already
+	//     have consumed them, seq and all);
+	//   - _devingo/* jNotif: gateway facts such as permission_resolved.
+	// Ordinary session/update frames remain replay body, and jReq entries stay
+	// out so a still-open runtime request is re-delivered by attach instead of
+	// duplicated from a rolled-back replay.
+	kept := make([]journalEntry, 0, len(s.journal))
+	highWater := snap.nextSeq
+	for _, e := range s.journal {
+		if e.seq >= highWater {
+			highWater = e.seq + 1
+		}
+		if e.seq < snap.nextSeq {
+			continue
+		}
+		keep := e.kind == jResp
+		if e.kind == jNotif {
+			var head struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(e.frame, &head) == nil {
+				keep = strings.HasPrefix(head.Method, "_devingo/")
+			}
+		}
+		if keep {
+			kept = append(kept, e)
+		}
+	}
+	if s.nextSeq < highWater {
+		s.nextSeq = highWater
+	}
+
+	merged := make([]journalEntry, 0, len(snap.journal)+len(kept))
+	merged = append(merged, snap.journal...)
+	merged = append(merged, kept...)
+	s.journal = merged
 	s.jBytes = snap.jBytes
-	s.nextSeq = snap.nextSeq
+	for _, e := range kept {
+		s.jBytes += len(e.frame)
+	}
 	s.epoch = snap.epoch
 	s.epochStart = snap.epochStart
 	s.loadSnapshot = nil
 	return false
 }
 
+func journalHasEntry(journal []journalEntry, seq uint64) bool {
+	i := sort.Search(len(journal), func(i int) bool { return journal[i].seq >= seq })
+	return i < len(journal) && journal[i].seq == seq
+}
+
 func (s *Session) hasEntry(seq uint64) bool {
-	if len(s.journal) == 0 {
-		return false
-	}
-	i := int(seq - s.journal[0].seq)
-	return i >= 0 && i < len(s.journal)
+	return journalHasEntry(s.journal, seq)
 }
 
 // appendLocked journals one frame, evicting the oldest entries past the
