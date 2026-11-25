@@ -78,7 +78,8 @@ import com.devingo.app.ChatItem
 import com.devingo.app.Kind
 import com.devingo.app.ToolDiff
 import com.devingo.app.WorkEntry
-import com.devingo.app.diffStatsOf
+import com.devingo.app.isActiveTool
+import com.devingo.app.lineStats
 import com.devingo.app.ui.theme.DevinGoColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -465,7 +466,9 @@ private fun ToolLogRow(
     onReviewDiff: (String) -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    val running = item.status == "in_progress"
+    // T4.1: pending counts as active too — a tool can jump pending →
+    // completed without ever reporting in_progress.
+    val running = item.isActiveTool()
     val detail = item.detail?.takeIf { it.isNotBlank() }
     val hasDetail = detail != null
     val clipboard = LocalClipboard.current
@@ -748,7 +751,7 @@ private fun ToolGroupRow(
 ) {
     val cs = MaterialTheme.colorScheme
     var expanded by remember(group.key) { mutableStateOf(false) }
-    val running = group.items.last().status == "in_progress"
+    val running = group.items.last().isActiveTool()
     val rot by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = tween(200),
@@ -818,9 +821,9 @@ private fun ToolGroupRow(
 
 // ---- diff card --------------------------------------------------------------------
 
-private enum class DiffKind { CONTEXT, ADD, DEL }
+internal enum class DiffKind { CONTEXT, ADD, DEL }
 
-private data class DiffRow(
+internal data class DiffRow(
     val kind: DiffKind,
     val text: String,
     val oldNo: Int = 0,
@@ -840,8 +843,9 @@ private const val DIFF_CONTEXT = 2
 
 /**
  * One file diff: header (icon, basename, +A/−R stats) over a mono line body.
- * The LCS runs off the main thread and is memoized per
- * (item id, path, old/new length); bodies over 4000 total lines hide.
+ * The LCS runs off the main thread and is memoized per (item id, diff
+ * content) — same-length edits still recompute (T3.4); bodies over 4000
+ * total lines hide.
  */
 @Composable
 internal fun DiffCard(
@@ -852,12 +856,12 @@ internal fun DiffCard(
     onReview: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    val oldLines = diff.oldText?.lineSequence()?.count() ?: 0
-    val newCount = remember(diff.newText) { diff.newText.lineSequence().count() }
-    val tooLarge = oldLines + newCount > DIFF_MAX_BODY_LINES
-    val (added, removed) = remember(diff.path, oldLines, newCount) {
-        diffStatsOf(listOf(diff))
-    }
+    // T3.2: stats are precomputed off the main thread (DiffStatsCache, warmed
+    // in buildTurns) — the card reads fields, never scans lines here.
+    val stats = diff.lineStats()
+    val tooLarge = stats.oldLines + stats.newLines > DIFF_MAX_BODY_LINES
+    val added = stats.added
+    val removed = stats.removed
     val basename = diff.path.replace('\\', '/').substringAfterLast('/')
         .ifBlank { diff.path }
 
@@ -941,9 +945,10 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
     val rows by produceState<List<DiffRow>?>(
         initialValue = null,
         memoKey,
-        diff.path,
-        diff.oldText?.length ?: -1,
-        diff.newText.length,
+        // T3.4: key on the diff value itself — data-class equality covers
+        // path + both texts, so a same-length content change recomputes
+        // instead of showing the stale rows the length keys used to pin.
+        diff,
     ) {
         value = withContext(Dispatchers.Default) {
             computeDiffRows(diff.oldText, diff.newText)
@@ -952,9 +957,8 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
     val all = rows
     if (all == null) {
         // Line-count placeholder while the LCS runs off the main thread.
-        val lines = remember(diff.newText) { diff.newText.lineSequence().count() }
         Text(
-            "差异计算中 · $lines 行",
+            "差异计算中 · ${diff.lineStats().newLines} 行",
             style = MaterialTheme.typography.labelMedium,
             color = cs.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1103,8 +1107,9 @@ private fun DiffCodeLine(
 
 // ---- diff engine -------------------------------------------------------------------
 
-/** Aligned old→new line diff with ±2 context hunks and ⋯ separators. */
-private fun computeDiffRows(oldText: String?, newText: String): List<DiffRow> {
+/** Aligned old→new line diff with ±2 context hunks and ⋯ separators.
+ *  Internal for the T3.4 unit test — not a public surface. */
+internal fun computeDiffRows(oldText: String?, newText: String): List<DiffRow> {
     val a = oldText?.lineSequence()?.toList().orEmpty()
     val b = newText.lineSequence().toList()
     var start = 0

@@ -59,6 +59,7 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Copy01
 import com.devingo.app.R
+import com.devingo.app.ui.LocalMotion
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.modifier.onClick
@@ -69,6 +70,10 @@ import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.toDp
 
 private const val COLLAPSE_LINES = 10
+
+/** T3.9: plain (non-observable) holder for the previous frame's code —
+ *  writes must not schedule recomposition. */
+private class PrevCodeRef(var value: String? = null)
 
 @Composable
 fun HighlightCodeBlock(
@@ -134,6 +139,17 @@ fun HighlightCodeBlock(
                     val displayCode = if (isExpanded) code else collapsedCode
                     val displayLines = remember(displayCode) { displayCode.lines() }
 
+                    // T3.9: a streaming block grows chunk by chunk — animating
+                    // that growth rubber-bands every LazyColumn measure. Only
+                    // user-driven reflows (wrap/expand toggles, i.e. frames
+                    // where `code` itself did NOT change) get the spring. The
+                    // previous frame's code rides a plain holder — snapshot
+                    // state would recompose this block twice per chunk (once
+                    // for the new text, once for the catch-up write).
+                    val prevCode = remember { PrevCodeRef() }
+                    val animateResize = prevCode.value == code
+                    androidx.compose.runtime.SideEffect { prevCode.value = code }
+
                     // 如果显示行号且自动换行，需要逐行渲染以保持对齐
                     when {
                         showLineNumbers && autoWrap -> {
@@ -154,6 +170,7 @@ fun HighlightCodeBlock(
                                 autoWrap = autoWrap,
                                 showLineNumbers = showLineNumbers,
                                 scrollState = scrollState,
+                                animateResize = animateResize,
                             )
                         }
                     }
@@ -313,6 +330,8 @@ private fun CodeBlockDefault(
     autoWrap: Boolean,
     showLineNumbers: Boolean,
     scrollState: ScrollState,
+    /** T3.9: size animation only for user-driven reflows — never stream growth. */
+    animateResize: Boolean,
 ) {
     Row(
         modifier = Modifier.then(
@@ -348,7 +367,11 @@ private fun CodeBlockDefault(
         SelectableContent {
             BetterText(
                 text = rememberHighlightedCode(displayCode, language, colorPalette),
-                modifier = Modifier.animateContentSize(),
+                modifier = if (animateResize) {
+                    Modifier.animateContentSize(LocalMotion.current.spatial())
+                } else {
+                    Modifier
+                },
                 style = codeTextStyle(textStyle),
             )
         }
