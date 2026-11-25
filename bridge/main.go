@@ -49,6 +49,7 @@ var (
 	devinKey   = flag.String("devinkey", os.Getenv("DEVIN_API_KEY"), "api key injected into ACP `authenticate` for spawned devin processes; default reads windsurf_api_key from devin's credentials.toml")
 	idleTTL    = flag.Duration("idle-ttl", 10*time.Minute, "grace period a session with no subscribers/running work/pending approvals stays hosted before the hub releases it")
 	permTTL    = flag.Duration("perm-ttl", 30*time.Minute, "how long an unanswered agent permission request stays pending before the gateway cancels it")
+	promptStall = flag.Duration("prompt-stall", 30*time.Minute, "a prompt whose session produces no devin output at all for this long is wedged: the hub sends session/cancel, then fails the round client-side after a grace period. Conservative default — a long test run inside one tool call can stay silent for ages")
 	pushURL    = flag.String("push", os.Getenv("DEVINGO_PUSH_URL"), "offline-push endpoint (e.g. https://ntfy.sh/<topic> or a compatible webhook): POSTs approval/turn-end pings when no client watches the session; default off (or DEVINGO_PUSH_URL / bridge.json push_url)")
 )
 

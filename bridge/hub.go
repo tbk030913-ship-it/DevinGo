@@ -151,7 +151,18 @@ type Session struct {
 	lastPrompter *Client         // preferred target for non-permission agent requests
 	idleSince    time.Time       // when it last became idle (no subs/in-flight/pending)
 	idleTimer    *time.Timer
+	// Prompt-stall watchdog (T2.3): lastDevinActivity stamps every devin
+	// frame scoped to this session; stallTimer is armed while a prompt is
+	// in flight. devin silent for a whole -prompt-stall window means the
+	// turn is wedged — running would never count down otherwise.
+	lastDevinActivity time.Time
+	stallTimer        *time.Timer
 }
+
+// stallCancelGrace is how long devin gets to answer the prompt after the
+// watchdog's session/cancel before the hub synthesizes the failure. A var
+// so tests can shrink it; not a flag — the stall duration is the tunable.
+var stallCancelGrace = 60 * time.Second
 
 // devinProc is one resident `devin acp` process. The "" profile is the
 // default process spawned on first demand; any other key (agentType +
@@ -635,6 +646,7 @@ func (h *Hub) procDied(p *devinProc, cause error) {
 		}
 		s.inflight = 0
 		s.loaders = map[*Client]int{}
+		s.stopStallTimerLocked()
 		if s.running > 0 {
 			s.running = 0
 			s.turnStartedAt = 0
@@ -843,6 +855,7 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 				cr.promptCounted = true
 				s.running++
 				s.lastPrompter = c
+				s.armStallLocked(h)
 				if s.running == 1 {
 					s.turnStartedAt = time.Now().UnixMilli()
 					h.broadcastTurnStateLocked(s)
@@ -869,6 +882,7 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 					}
 					if s.running == 0 {
 						s.turnStartedAt = 0
+						s.stopStallTimerLocked()
 						h.broadcastTurnStateLocked(s)
 					}
 				}
@@ -1006,7 +1020,11 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 	delete(h.pendingClient, n)
 	h.mu.Unlock()
 	if cr == nil {
-		return // client gave up / timed out
+		// Matched nothing pending: the requester gave up, the gateway's
+		// own call timed out, or the stall watchdog already synthesized
+		// the failure — this response is too late either way.
+		log.Printf("devin pid %d response id %d matched no pending request; dropped (late or superseded)", p.pid, n)
+		return
 	}
 	if cr.waiter != nil {
 		cr.waiter <- callResult{frame: append([]byte(nil), line...)}
@@ -1055,6 +1073,7 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 	// gone) session after a delete+lazy-recreate edge.
 	if cr.session != nil {
 		cr.session.inflight--
+		cr.session.lastDevinActivity = time.Now()
 		if cr.promptCounted {
 			cr.session.running--
 			if cr.session.lastPrompter == cr.client {
@@ -1062,6 +1081,7 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			}
 			if cr.session.running == 0 {
 				cr.session.turnStartedAt = 0
+				cr.session.stopStallTimerLocked()
 				h.broadcastTurnStateLocked(cr.session)
 			}
 			// Offline push: a turn that just ended with no live audience
@@ -1183,6 +1203,7 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 	var reqEntry journalEntry
 	if sid != "" {
 		s = h.getSessionLocked(sid, p.key)
+		s.lastDevinActivity = time.Now()
 		ar.session = s
 		s.pending[internal] = ar
 		reqEntry = h.appendLocked(s, jReq, wire, "")
@@ -1356,6 +1377,7 @@ func (h *Hub) devinNotification(p *devinProc, line []byte, head rpcHead) {
 		return
 	}
 	s := h.getSessionLocked(sid, p.key)
+	s.lastDevinActivity = time.Now()
 	entry := h.appendLocked(s, jNotif, line, "")
 	if head.Method == "session/update" {
 		var env struct {
@@ -1913,6 +1935,7 @@ func (h *Hub) dropSessionLocked(s *Session, sendClose bool) {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
+	s.stopStallTimerLocked()
 	for _, ar := range s.pending {
 		delete(h.pendingAgent, ar.id)
 		ar.timer.Stop()
@@ -1996,6 +2019,96 @@ func (s *Session) cancelIdleLocked() {
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
+	}
+}
+
+// ------------------------------------------------ prompt-stall watchdog ---
+
+// armStallLocked starts the session's stall watchdog when a prompt goes
+// in flight. One timer per session: overlapping prompts share it — the
+// quiet window it measures is session-wide, not per prompt.
+func (s *Session) armStallLocked(h *Hub) {
+	if *promptStall <= 0 || s.stallTimer != nil {
+		return
+	}
+	s.stallTimer = time.AfterFunc(*promptStall, func() { h.stallCheck(s) })
+}
+
+func (s *Session) stopStallTimerLocked() {
+	if s.stallTimer != nil {
+		s.stallTimer.Stop()
+		s.stallTimer = nil
+	}
+}
+
+// stallCheck is the watchdog's first fire. Activity inside the window
+// means devin is still talking — re-arm for the remainder of a full quiet
+// period. A genuine stall nudges devin with session/cancel and gives it
+// stallCancelGrace to answer before the failure is synthesized.
+func (h *Hub) stallCheck(s *Session) {
+	h.mu.Lock()
+	s.stallTimer = nil
+	if s.running == 0 {
+		h.mu.Unlock()
+		return
+	}
+	if elapsed := time.Since(s.lastDevinActivity); elapsed < *promptStall {
+		wait := *promptStall - elapsed
+		s.stallTimer = time.AfterFunc(wait, func() { h.stallCheck(s) })
+		h.mu.Unlock()
+		return
+	}
+	p := h.procs[s.procKey]
+	sid := s.id
+	s.stallTimer = time.AfterFunc(stallCancelGrace, func() { h.stallAbort(s) })
+	h.mu.Unlock()
+
+	log.Printf("session %s: no devin activity for %s with a prompt in flight; sending session/cancel", sid, *promptStall)
+	if p == nil {
+		return
+	}
+	wire, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "session/cancel",
+		"params": map[string]any{"sessionId": sid},
+	})
+	if err := p.writeLine(wire); err != nil {
+		log.Printf("session %s: stall cancel write: %v", sid, err)
+	}
+}
+
+// stallAbort ends the grace window: any prompt of this session still
+// unanswered gets a synthesized gateway error routed through the normal
+// response path (running counts down, turn_running(false) broadcasts, the
+// result journals). devin's real response arriving later matches no
+// pending id and is dropped with a log — the client is never answered
+// twice.
+func (h *Hub) stallAbort(s *Session) {
+	h.mu.Lock()
+	s.stallTimer = nil
+	var victims []struct {
+		id int64
+		p  *devinProc
+	}
+	for id, cr := range h.pendingClient {
+		if cr.session == s && cr.promptCounted {
+			victims = append(victims, struct {
+				id int64
+				p  *devinProc
+			}{id, cr.proc})
+		}
+	}
+	h.mu.Unlock()
+	for _, v := range victims {
+		log.Printf("session %s: prompt id %d still unanswered %s after cancel; synthesizing error",
+			s.id, v.id, stallCancelGrace)
+		wire, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": v.id,
+			"error": map[string]any{
+				"code":    -32000,
+				"message": "Devin 长时间无响应，已结束本轮",
+			},
+		})
+		h.onDevinLine(v.p, wire)
 	}
 }
 

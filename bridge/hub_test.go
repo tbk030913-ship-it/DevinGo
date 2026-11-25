@@ -37,7 +37,8 @@ type rpcMsg = map[string]any
 //	                then the prompt result; "ELICIT" also emits
 //	                elicitation/create with devin-side id 911; "STALL" emits
 //	                nothing and never responds (prompt-stall watchdog +
-//	                open-turn tests)
+//	                open-turn tests); "LATE" stays silent 2s then answers
+//	                (watchdog synthesis must beat it, late frame drops)
 //	session/set_config_option -> updates the stub's current mode/model and
 //	                answers with the full configOptions array (as devin does)
 //	session/list -> one canned entry (sessionId S001)
@@ -219,6 +220,16 @@ func main() {
 				// Total silence: no chunks, no response. The prompt-stall
 				// watchdog test needs devin to go quiet mid-turn; open-turn
 				// tests use it to keep running pinned at 1.
+				break
+			}
+			if strings.Contains(text, "LATE") {
+				// Wedged mid-turn, then un wedges: silent for 2s (no chunks,
+				// stdin unread — even the watchdog's cancel waits in the
+				// pipe), then the real result. The stall watchdog must have
+				// synthesized the round's end long before this lands, and the
+				// late frame must drop client-invisible.
+				time.Sleep(2 * time.Second)
+				respond(id, rpc{"stopReason": "end_turn"})
 				break
 			}
 			notifyUpdate(sid, "chunk-1")
@@ -1105,6 +1116,79 @@ func TestElicitationBroadcastAndTimeoutShape(t *testing.T) {
 	s := readStats(t, stats)
 	if !strings.Contains(s, `"action":"cancel"`) {
 		t.Fatalf("devin never got the elicitation-shaped timeout cancel:\n%s", s)
+	}
+}
+
+// T2.3: a prompt devin never answers must not wedge running forever.
+// The watchdog cancels the turn devin-side at -prompt-stall, then — after
+// the grace window — synthesizes the error response: the client sees its
+// round end, turn_running(false) broadcasts, and devin's real answer
+// arriving later is dropped instead of double-delivered.
+func TestPromptStallWatchdog(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	oldStall, oldGrace := *promptStall, stallCancelGrace
+	*promptStall = 500 * time.Millisecond
+	stallCancelGrace = 400 * time.Millisecond
+	t.Cleanup(func() { *promptStall = oldStall; stallCancelGrace = oldGrace })
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	// LATE: devin goes silent for 2s, then answers — the synthesis (at
+	// ~900ms) must win, the real frame must drop.
+	start := time.Now()
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "LATE"}},
+	})
+
+	// The 0->1 edge broadcasts running=true while the turn looks healthy.
+	tru := a.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	if p, _ := tru["params"].(rpcMsg); p["running"] != true {
+		t.Fatalf("turn_running params = %v, want running=true", p)
+	}
+
+	// The client gets the synthesized error — stall (500ms) + grace
+	// (400ms) after the forward, well before devin's real 2s answer.
+	// (Asserting the cancel in stats first would mis-time this: the
+	// wedged stub only READS the cancel after it wakes, so the stats
+	// line lands at ~2s no matter how early the gateway wrote it.)
+	resp := a.awaitID(t, 9, 20*time.Second)
+	if elapsed := time.Since(start); elapsed > 1800*time.Millisecond {
+		t.Fatalf("round ended after %v — the real (late) response won, not the synthesis", elapsed)
+	}
+	errObj, _ := resp["error"].(rpcMsg)
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "长时间无响应") {
+		t.Fatalf("prompt response error = %v, want the synthesized stall message", resp["error"])
+	}
+	end := a.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	if p, _ := end["params"].(rpcMsg); p["running"] != false {
+		t.Fatalf("post-stall turn_running params = %v, want running=false", p)
+	}
+	bridgeHub.mu.Lock()
+	running := bridgeHub.sessions[sid].running
+	bridgeHub.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("session running = %d after synthesis, want 0", running)
+	}
+
+	// The cancel must have reached devin exactly once — visible in stats
+	// by the time the stub wakes and scans its stdin buffer.
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"method":"session/cancel"`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if countStats(t, stats, `"method":"session/cancel"`) != 1 {
+		t.Fatalf("devin received %d stall cancels, want 1:\n%s",
+			countStats(t, stats, `"method":"session/cancel"`), readStats(t, stats))
+	}
+
+	// The real answer lands at ~2s and must drop hub-side: silence.
+	time.Sleep(time.Until(start.Add(2600 * time.Millisecond)))
+	if m, ok := a.nextWithin(400 * time.Millisecond); ok {
+		t.Fatalf("late devin response leaked to the client: %v", m)
 	}
 }
 
