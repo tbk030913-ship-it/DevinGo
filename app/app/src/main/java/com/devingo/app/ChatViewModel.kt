@@ -113,6 +113,8 @@ class ChatViewModel(
             usageOutput = sui.usageOutput,
             usageCacheRead = sui.usageCacheRead,
             running = sui.running,
+            cancelling = sui.cancelling,
+            activeTurnStartMs = sui.activeTurnStartMs,
             extraConfigOptions = sui.extraConfigOptions,
             revertSupported = conn.revertSupported,
             subagentSupported = conn.subagentSupported,

@@ -37,6 +37,9 @@ class FakeAcpClient : AcpClient() {
     val configCalls: List<ConfigCall>
         get() = synchronized(lock) { _configCalls.toList() }
 
+    var socketOpenForTest = true
+    override val socketOpen: Boolean get() = socketOpenForTest
+
     var configError: Throwable? = null
     var configResponse: List<ConfigOption> = emptyList()
 
@@ -105,7 +108,8 @@ class SessionStoreTestHarness(
     private val scheduler: TestCoroutineScheduler,
     sessionId: String = "session-test",
 ) {
-    val scope = TestScope(UnconfinedTestDispatcher(scheduler))
+    private val dispatcher = UnconfinedTestDispatcher(scheduler)
+    val scope = TestScope(dispatcher)
     val client = FakeAcpClient()
     val notifier = RecordingSessionNotifier()
     val json = Json {
@@ -119,10 +123,15 @@ class SessionStoreTestHarness(
         json = json,
         notifier = notifier,
         scope = scope,
-    )
+        promptEncodingDispatcher = dispatcher,
+    ).also { it.markSubscribed() }
 
     fun advanceUntilIdle() {
         scheduler.advanceUntilIdle()
+    }
+
+    fun advanceTimeBy(delayTimeMillis: Long) {
+        scheduler.advanceTimeBy(delayTimeMillis)
     }
 
     fun close() {

@@ -55,6 +55,10 @@ data class UiState(
     val usageOutput: Long = 0,
     val usageCacheRead: Long = 0,
     val running: Boolean = false,
+    /** A session/cancel is awaiting the turn's end — only Stop is inert. */
+    val cancelling: Boolean = false,
+    /** Whole-turn start in wall-clock ms; changes across steered continuations. */
+    val activeTurnStartMs: Long = 0,
     /** True while `authenticate` is in flight — the browser is waiting on the PC. */
     val awaitingBrowserLogin: Boolean = false,
     /** True while the auto-reconnect loop is retrying a dropped socket. */
@@ -376,6 +380,10 @@ data class SessionUi(
     val usageOutput: Long = 0,
     val usageCacheRead: Long = 0,
     val running: Boolean = false,
+    /** Cancel requested; cleared on the falling edge or watchdog timeout. */
+    val cancelling: Boolean = false,
+    /** Whole-turn start in wall-clock ms; changes across steered continuations. */
+    val activeTurnStartMs: Long = 0,
     /** The store is subscribed at the gateway — false while attaching and
      *  after a failed attach/subscription loss on a still-live socket. */
     val attached: Boolean = false,

@@ -48,6 +48,7 @@ class SessionService : Service() {
     override fun onCreate() {
         super.onCreate()
         connectionManager = ConnectionManager.get(application)
+        connectionManager.startLiveActivityPipeline()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -261,24 +261,11 @@ internal fun Composer(
         else -> SendState.Disabled
     }
 
-    // t3code "Stopping" affordance: after the tap the stop button greys and
-    // goes inert until the turn actually drops (running → false) or a 10s
-    // cap returns it. Hoisted here (keyed by session) because the two
-    // ComposerSendArea layers swap on focus — a per-layer flag would
-    // re-arm Stop mid-cancel and leak into the next session.
-    var stopping by remember(ui.sessionId) { mutableStateOf(false) }
-    LaunchedEffect(ui.running) {
-        if (!ui.running) stopping = false
-    }
-    LaunchedEffect(stopping) {
-        if (stopping) {
-            kotlinx.coroutines.delay(10_000)
-            stopping = false
-        }
-    }
-    val onStopTap = {
-        stopping = true
-        onStop()
+    // A menu opened for one turn must not survive into the next idle state:
+    // its 立即转向 action would otherwise become an ordinary send with a
+    // misleading steered badge. cancelling itself lives in the store (C3).
+    LaunchedEffect(ui.activeTurnStartMs) {
+        sendMenu = false
     }
 
     // Expanded layer: focused (the user's own expansion), multi-line input,
@@ -505,8 +492,8 @@ internal fun Composer(
                             onSendMenuChange = { sendMenu = it },
                             onSend = onSend,
                             onSteer = onSteer,
-                            stopping = stopping,
-                            onStop = onStopTap,
+                            cancelling = ui.cancelling,
+                            onStop = onStop,
                         )
                     }
                 }
@@ -595,8 +582,8 @@ internal fun Composer(
                                 onSendMenuChange = { sendMenu = it },
                                 onSend = onSend,
                                 onSteer = onSteer,
-                                stopping = stopping,
-                                onStop = onStopTap,
+                                cancelling = ui.cancelling,
+                                onStop = onStop,
                             )
                         },
                     )
@@ -733,8 +720,8 @@ private fun ComposerSendArea(
     onSendMenuChange: (Boolean) -> Unit,
     onSend: () -> Unit,
     onSteer: () -> Unit,
-    /** Cancel tap latched parent-side — greys/inerts until the turn drops. */
-    stopping: Boolean,
+    /** Store-owned cancel-in-flight state — inerts Stop only, never Send. */
+    cancelling: Boolean,
     onStop: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -757,7 +744,8 @@ private fun ComposerSendArea(
                     }
                 }
             },
-            enabled = sendState != SendState.Disabled && !stopping,
+            enabled = sendState != SendState.Disabled &&
+                (sendState != SendState.Stop || !cancelling),
             shape = CircleShape,
             color = Color.Transparent,
             modifier = Modifier.size(48.dp),
@@ -770,7 +758,9 @@ private fun ComposerSendArea(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = if (sendState == SendState.Disabled || stopping) {
+                    color = if (sendState == SendState.Disabled ||
+                        (sendState == SendState.Stop && cancelling)
+                    ) {
                         DevinGoColors.disabledButton
                     } else {
                         cs.primary

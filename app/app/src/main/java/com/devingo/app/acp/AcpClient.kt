@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -274,8 +275,16 @@ open class AcpClient(
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile private var ws: WebSocket? = null
+    private val socketOpenState = AtomicBoolean(false)
+    /** True between the current socket's onOpen and its close/failure callback. */
+    open val socketOpen: Boolean get() = socketOpenState.get()
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, PendingCall>()
+    /**
+     * Set when [emit] runs inside [dispatch] on the same reader thread —
+     * tells dispatch whether a journaled frame surfaced any event at all.
+     */
+    private val dispatchEmitted = ThreadLocal.withInitial<Boolean> { false }
 
     /** A client->agent request awaiting its response, plus its session key. */
     private class PendingCall(
@@ -293,7 +302,14 @@ open class AcpClient(
     val events: Flow<InboundEvent> = _events.receiveAsFlow()
 
     private fun emit(sessionId: String?, seq: Long, event: AcpEvent) {
+        dispatchEmitted.set(true)
         _events.trySend(InboundEvent(sessionId, seq, event))
+    }
+
+    /** Record a consumed journal seq; inside dispatch this marks it accounted for. */
+    private fun trackSeq(sessionId: String, seq: Long) {
+        dispatchEmitted.set(true)
+        seqTracker?.invoke(sessionId, seq)
     }
 
     /** Called for every agent->client request; must call req.respond/respondError. */
@@ -315,6 +331,9 @@ open class AcpClient(
             reqBuilder.header("Authorization", "Bearer $token")
         }
         suspendCancellableCoroutine { cont ->
+            socketOpenState.set(false)
+            // onClosing and onClosed commonly both fire for one peer close.
+            val disconnectEmitted = AtomicBoolean(false)
             val socket = http.newWebSocket(reqBuilder.build(), object : WebSocketListener() {
                 // Every callback first checks the socket is still `ws`: a
                 // dying socket can fire late, after a fresh connect already
@@ -333,6 +352,7 @@ open class AcpClient(
                         webSocket.close(1000, "cancelled")
                         return
                     }
+                    socketOpenState.set(true)
                     cont.resume(Unit)
                 }
 
@@ -349,7 +369,8 @@ open class AcpClient(
                     // Fail fast — the socket is already dead (e.g. devin
                     // exited → 1011), so pending requests must not hang
                     // until their own timeouts notice.
-                    failAll(closeText(code, reason))
+                    socketOpenState.set(false)
+                    failAll(closeText(code, reason), emitEvent = disconnectEmitted.compareAndSet(false, true))
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -359,13 +380,15 @@ open class AcpClient(
                             AcpException("连接失败: ${t.message ?: t.javaClass.simpleName}"),
                         )
                     } else {
-                        failAll("连接断开: ${t.message ?: t.javaClass.simpleName}")
+                        socketOpenState.set(false)
+                        failAll("连接断开: ${t.message ?: t.javaClass.simpleName}", emitEvent = disconnectEmitted.compareAndSet(false, true))
                     }
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (webSocket !== ws) return
-                    failAll(closeText(code, reason))
+                    socketOpenState.set(false)
+                    failAll(closeText(code, reason), emitEvent = disconnectEmitted.compareAndSet(false, true))
                 }
             })
             ws = socket
@@ -379,6 +402,7 @@ open class AcpClient(
      * and a stale one racing a fresh socket would clear the new liveness.
      */
     fun disconnect() {
+        socketOpenState.set(false)
         ws?.close(1000, "bye")
         ws = null
         failAll("已断开", emitEvent = false)
@@ -455,7 +479,7 @@ open class AcpClient(
         val result = json.decodeFromJsonElement<SessionNewResult>(frame["result"] ?: frame)
         // The result is journaled as the new session's first entry: seed the
         // caller's cursor so a later attach doesn't replay what we saw live.
-        frame.seq()?.let { seq -> seqTracker?.invoke(result.sessionId, seq) }
+        frame.seq()?.let { seq -> trackSeq(result.sessionId, seq) }
         return result
     }
 
@@ -486,11 +510,14 @@ open class AcpClient(
      * Prompt with arbitrary content blocks — text, image/audio
      * (`data`+`mimeType`), resource links (`uri`+`name`), …
      */
-    open suspend fun promptBlocks(sessionId: String, blocks: List<ContentBlock>): PromptResult = request(
-        AcpMethods.SESSION_PROMPT,
-        json.encodeToJsonElement(PromptParams(sessionId, blocks)),
-        timeoutMs = 0, // a turn can run for a very long time
-    ).let { json.decodeFromJsonElement(it["result"] ?: it) }
+    open suspend fun promptBlocks(sessionId: String, blocks: List<ContentBlock>): PromptResult =
+        withContext(Dispatchers.Default) {
+            request(
+                AcpMethods.SESSION_PROMPT,
+                json.encodeToJsonElement(PromptParams(sessionId, blocks)),
+                timeoutMs = 0, // a turn can run for a very long time
+            ).let { json.decodeFromJsonElement(it["result"] ?: it) }
+        }
 
     fun cancel(sessionId: String) = notify(
         AcpMethods.SESSION_CANCEL,
@@ -967,7 +994,7 @@ open class AcpClient(
     )
 
     private fun notify(method: String, params: JsonElement) {
-        send(
+        sendNow(
             buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("method", method)
@@ -976,7 +1003,7 @@ open class AcpClient(
         )
     }
 
-    private suspend fun request(
+    internal suspend fun request(
         method: String,
         params: JsonElement?,
         timeoutMs: Long = 60_000,
@@ -1008,6 +1035,10 @@ open class AcpClient(
             } else {
                 deferred.await()
             }
+        } catch (e: TimeoutCancellationException) {
+            pending.remove(id)
+            deferred.cancel()
+            throw AcpException("请求超时（${timeoutMs / 1000}s）：$method")
         } catch (e: CancellationException) {
             pending.remove(id)
             deferred.cancel()
@@ -1019,14 +1050,57 @@ open class AcpClient(
     private fun JsonObject.seq(): Long? =
         (this["_seq"] as? JsonPrimitive)?.longOrNull
 
-    private fun send(obj: JsonObject) {
+    /**
+     * Serialize a client request off the caller's thread — image prompts can
+     * carry megabytes of Base64, and `JsonObject.toString()` is the expensive
+     * part. Only OkHttp's thread-safe `send` runs back on the caller.
+     */
+    private suspend fun send(obj: JsonObject) {
         val socket = ws ?: throw AcpException("未连接")
-        if (!socket.send(obj.toString())) {
+        val frame = withContext(Dispatchers.Default) { obj.toString() }
+        sendFrame(socket, frame)
+    }
+
+    /** Tiny fire-and-forget frames (cancel/responses) serialize inline. */
+    private fun sendNow(obj: JsonObject) {
+        val socket = ws ?: throw AcpException("未连接")
+        sendFrame(socket, obj.toString())
+    }
+
+    private fun sendFrame(socket: WebSocket, frame: String) {
+        val bytes = utf8ByteCount(frame)
+        if (bytes > MAX_FRAME_BYTES) {
+            throw AcpException("附件太大（${formatMiB(bytes)}），请减少图片或缩短文字")
+        }
+        if (!socket.send(frame)) {
             throw AcpException("发送失败（连接已关闭）")
         }
     }
 
-    private fun dispatch(text: String) {
+    /** Exact UTF-8 length without allocating a second copy of a large frame. */
+    private fun utf8ByteCount(s: String): Long {
+        var count = 0L
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            when {
+                c.code < 0x80 -> count += 1
+                c.code < 0x800 -> count += 2
+                c.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate() -> {
+                    count += 4
+                    i++
+                }
+                else -> count += 3 // BMP or an unpaired surrogate's replacement char
+            }
+            i++
+        }
+        return count
+    }
+
+    private fun formatMiB(bytes: Long): String =
+        String.format(java.util.Locale.US, "%.1f MB", bytes / 1_000_000.0)
+
+    internal fun dispatch(text: String) {
         val obj = try {
             json.parseToJsonElement(text).jsonObject
         } catch (e: Exception) {
@@ -1040,11 +1114,26 @@ open class AcpClient(
         // be misrouted to handleIncomingRequest.
         val id = obj["id"]?.takeIf { it !is JsonNull }
         val seq = obj.seq() ?: 0
+        val sessionId = ((obj["params"] as? JsonObject)?.get("sessionId")
+            ?: (obj["result"] as? JsonObject)?.get("sessionId"))
+            as? JsonPrimitive
+        val sid = sessionId?.textOrNull
 
-        when {
-            method == null && id != null -> handleResponse(id, obj)      // our response
-            method != null && id == null -> handleNotification(method, obj["params"], seq)
-            method != null && id != null -> handleIncomingRequest(method, id, obj["params"], seq)
+        dispatchEmitted.set(false)
+        try {
+            when {
+                method == null && id != null -> handleResponse(id, obj)      // our response
+                method != null && id == null -> handleNotification(method, obj["params"], seq)
+                method != null && id != null -> handleIncomingRequest(method, id, obj["params"], seq)
+            }
+        } finally {
+            // A journaled frame that surfaced no event still consumed its seq
+            // (unknown/info-only/malformed updates, gateway frames, open
+            // agent requests). Record it before the reader advances to the
+            // next frame or that hole reads as a live gap.
+            val emitted = dispatchEmitted.get() == true
+            dispatchEmitted.set(false)
+            if (!emitted && sid != null && seq > 0) seqTracker?.invoke(sid, seq)
         }
     }
 
@@ -1054,7 +1143,7 @@ open class AcpClient(
         // Journaled responses carry _seq; keep the session's cursor current.
         val seq = obj.seq()
         if (call.sessionId != null && seq != null) {
-            seqTracker?.invoke(call.sessionId, seq)
+            trackSeq(call.sessionId, seq)
         }
         val error = obj["error"] as? JsonObject
         if (error != null) {
@@ -1080,7 +1169,7 @@ open class AcpClient(
         // so seeding any later would let the next frame's liveGap check
         // read this seq as a hole (adjacency-only — a real gap before it
         // still trips and re-attaches).
-        if (sessionId != null && seq > 0) seqTracker?.invoke(sessionId, seq)
+        if (sessionId != null && seq > 0) trackSeq(sessionId, seq)
         val req = IncomingRequest(id, method, p, sessionId, seq)
         // A handler that already answered and then throws would otherwise send
         // a SECOND message with the same id (the catch block's error response).
@@ -1090,7 +1179,7 @@ open class AcpClient(
                 Log.w(TAG, "Duplicate response suppressed for $method (id=$id)")
             } else {
                 runCatching {
-                    send(
+                    sendNow(
                         buildJsonObject {
                             put("jsonrpc", "2.0")
                             put("id", id)
@@ -1159,7 +1248,7 @@ open class AcpClient(
                 // A journaled response owned by another client consumed its
                 // _seq even when nothing below surfaces an event — seed it
                 // or the next live frame reads the hole as a gap.
-                if (sessionId != null && seq > 0) seqTracker?.invoke(sessionId, seq)
+                if (sessionId != null && seq > 0) trackSeq(sessionId, seq)
                 // Only a session/prompt result is a turn boundary — every
                 // other journaled response (set_mode, fs, …) is not, even
                 // when it carries an error: a bogus end would wedge running
@@ -1510,6 +1599,8 @@ open class AcpClient(
 
     companion object {
         private const val TAG = "AcpClient"
+        /** 3.75 MiB — the bridge's 4 MiB read limit minus JSON/framing headroom. */
+        internal const val MAX_FRAME_BYTES = 3_932_160L
 
         /**
          * The `clientCapabilities._meta` declaration that unlocks devin's

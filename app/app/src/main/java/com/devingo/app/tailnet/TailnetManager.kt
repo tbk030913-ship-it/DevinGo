@@ -50,6 +50,9 @@ object TailnetManager {
     /** Serializes native start/stop/logout so rapid toggles can't interleave. */
     private val lifecycleMutex = Mutex()
 
+    /** Bumped by stop/logout; a start that crosses one must not revive the node. */
+    @Volatile private var lifecycleGeneration = 0
+
     /** target ("host:port") → loopback port; listeners die with the node. */
     private val forwardCache = ConcurrentHashMap<String, Int>()
 
@@ -69,6 +72,7 @@ object TailnetManager {
         }
         scope.launch {
             lifecycleMutex.withLock {
+                val generation = lifecycleGeneration
                 val s = _state.value
                 if (s is TailnetState.Starting || s is TailnetState.Running ||
                     s is TailnetState.NeedsLogin || s is TailnetState.NeedsMachineAuth
@@ -80,16 +84,23 @@ object TailnetManager {
                 val err = runCatching {
                     TailnetNative.start(stateDir(), cacheDir(), hostname())
                 }.getOrElse { it.message ?: "原生启动失败" }
+                if (generation != lifecycleGeneration) {
+                    // stop() fired while the blocking native start was in
+                    // flight — don't let its completion resurrect the node.
+                    runCatching { TailnetNative.stop() }
+                    return@withLock
+                }
                 if (err.isNotEmpty()) {
                     _state.value = TailnetState.Failed(err)
                     return@withLock
                 }
-                pollLoop()
+                pollLoop(generation)
             }
         }
     }
 
     fun stop() {
+        lifecycleGeneration++
         pollJob?.cancel()
         pollJob = null
         forwardCache.clear()
@@ -103,6 +114,7 @@ object TailnetManager {
 
     /** Wipe the tailnet login, then restart so the flow returns to 需要登录. */
     fun logout() {
+        lifecycleGeneration++
         pollJob?.cancel()
         pollJob = null
         forwardCache.clear()
@@ -113,12 +125,13 @@ object TailnetManager {
         }
     }
 
-    private fun pollLoop() {
+    private fun pollLoop(generation: Int) {
         pollJob?.cancel()
         pollJob = scope.launch {
             var interactive = false // saw a state that isn't startup-in-progress
             val deadline = System.currentTimeMillis() + 30_000
             while (isActive) {
+                if (generation != lifecycleGeneration) return@launch
                 val st = fetchState()
                 if (!isActive) return@launch // a cancelled poll must not revive state
                 when (st) {
