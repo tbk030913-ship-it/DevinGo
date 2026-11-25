@@ -107,23 +107,11 @@ fun AppShell(vm: ChatViewModel, prefs: Prefs) {
     AnimatedContent(
         targetState = page is Page.Chat,
         transitionSpec = {
-            if (targetState) {
-                (
-                    slideInHorizontally(motion.slow()) { it / 4 } +
-                        fadeIn(motion.enter())
-                    ) togetherWith (
-                    slideOutHorizontally(motion.slow()) { -it / 10 } +
-                        fadeOut(motion.exit())
-                    )
-            } else {
-                (
-                    slideInHorizontally(motion.slow()) { -it / 10 } +
-                        fadeIn(motion.enter())
-                    ) togetherWith (
-                    slideOutHorizontally(motion.slow()) { it / 4 } +
-                        fadeOut(motion.exit())
-                    )
-            }
+            val pushIn = slideInHorizontally(motion.slow()) { it / 4 } + fadeIn(motion.enter())
+            val pushOut = slideOutHorizontally(motion.slow()) { -it / 10 } + fadeOut(motion.exit())
+            val popIn = slideInHorizontally(motion.slow()) { -it / 10 } + fadeIn(motion.enter())
+            val popOut = slideOutHorizontally(motion.slow()) { it / 4 } + fadeOut(motion.exit())
+            if (targetState) pushIn togetherWith pushOut else popIn togetherWith popOut
         },
         label = "page",
         modifier = Modifier.fillMaxSize(),
