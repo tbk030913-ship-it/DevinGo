@@ -60,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -878,13 +879,16 @@ private fun SessionSkeletons() {
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 14.dp),
             ) {
+                // M17: one sweep language everywhere — the stepped shimmer
+                // (zero frames during its pause, foreground-gated) replaces
+                // the old per-block 60fps sweep.
                 Box(
                     Modifier
                         .fillMaxWidth(0.6f)
                         .height(16.dp)
                         .clip(RoundedCornerShape(4.dp))
                         .background(cs.surfaceContainer)
-                        .shimmer(),
+                        .steppedShimmer(highlight = Color.White),
                 )
                 Spacer(Modifier.height(8.dp))
                 Box(
@@ -893,7 +897,7 @@ private fun SessionSkeletons() {
                         .height(12.dp)
                         .clip(RoundedCornerShape(4.dp))
                         .background(cs.surfaceContainer)
-                        .shimmer(),
+                        .steppedShimmer(highlight = Color.White),
                 )
             }
         }

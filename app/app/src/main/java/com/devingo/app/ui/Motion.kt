@@ -54,8 +54,14 @@ import androidx.compose.ui.text.TextStyle
  *
  * Distance explains origin: things rise a short way from the edge they
  * belong to, small items pop from 0.9 scale — never full-height slides
- * inside a screen. Under the system's "remove animations" setting every
- * spec collapses to snap and loops (shimmer, pulse) don't run.
+ * inside a screen.
+ *
+ * Under reduced motion (the system's animator scale at zero, or the
+ * in-app toggle) motion becomes meaning-preserving fades, mirroring
+ * iOS's "reduce motion" semantics: spatial movement snaps to its final
+ * state while opacity keeps a very short cross-fade ([enter] 80ms /
+ * [exit] 60ms) so changes still read as transitions, not teleporting
+ * hard cuts. Loop animations (shimmer, pulse) don't run at all.
  */
 @Immutable
 class MotionScheme(val reduced: Boolean) {
@@ -69,10 +75,10 @@ class MotionScheme(val reduced: Boolean) {
         if (reduced) snap() else spring(dampingRatio = 1f, stiffness = 220f)
 
     fun <T> enter(): FiniteAnimationSpec<T> =
-        if (reduced) snap() else tween(ENTER_MS, easing = Decelerate)
+        if (reduced) tween(REDUCED_ENTER_MS) else tween(ENTER_MS, easing = Decelerate)
 
     fun <T> exit(): FiniteAnimationSpec<T> =
-        if (reduced) snap() else tween(EXIT_MS, easing = Accelerate)
+        if (reduced) tween(REDUCED_EXIT_MS) else tween(EXIT_MS, easing = Accelerate)
 
     /** A section opening under its header (disclosure rows, detail bodies). */
     fun expandIn(): EnterTransition =
@@ -133,6 +139,10 @@ class MotionScheme(val reduced: Boolean) {
     companion object {
         const val ENTER_MS = 180
         const val EXIT_MS = 120
+
+        /** Reduced-motion fades: short enough to read as instant, not a cut. */
+        const val REDUCED_ENTER_MS = 80
+        const val REDUCED_EXIT_MS = 60
         private val Decelerate = CubicBezierEasing(0.2f, 0f, 0f, 1f)
         private val Accelerate = CubicBezierEasing(0.4f, 0f, 1f, 1f)
     }
