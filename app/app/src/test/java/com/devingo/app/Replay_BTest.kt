@@ -60,6 +60,21 @@ class Replay_BTest {
         }
 
     @Test
+    fun `failed load rewind restores pre-attach cursor rather than zero`() =
+        sessionStoreHarnessTest {
+            store.noteSeq(5)
+            store.beginReplay()
+            store.beginLoad()
+
+            // Partial replay frames may have advanced the cursor before
+            // devin answers the load with an error.
+            store.noteSeq(8)
+            store.endReplay()
+
+            assertEquals(5L, store.lastSeq)
+        }
+
+    @Test
     fun `reset attach replay replaces existing transcript instead of appending`() =
         sessionStoreHarnessTest {
             fun route(ev: InboundEvent) {

@@ -897,7 +897,10 @@ class SessionStore(
             consumedSeqs.clear()
         }
         replayBaseSeq = 0
-        replayRewindSeq = 0
+        // Keep the outer beginReplay's rewind cursor: a failed load can
+        // leave the bridge's rolled-back old epoch perfectly valid, and
+        // endReplay must restore that cursor instead of forcing afterSeq=0
+        // (which would append the same history to the surviving transcript).
         liveSeqFloor = 0
         remapTimingsOnCommit = false
         prepareFreshReplayStage()
