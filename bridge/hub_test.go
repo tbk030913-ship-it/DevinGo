@@ -34,8 +34,10 @@ type rpcMsg = map[string]any
 //	session/load -> two replay updates for params.sessionId, then result
 //	session/prompt -> three chunk updates; "PERM" in the prompt text also
 //	                emits session/request_permission with devin-side id 910,
-//	                then the prompt result; "STALL" emits nothing and never
-//	                responds (prompt-stall watchdog + open-turn tests)
+//	                then the prompt result; "ELICIT" also emits
+//	                elicitation/create with devin-side id 911; "STALL" emits
+//	                nothing and never responds (prompt-stall watchdog +
+//	                open-turn tests)
 //	session/set_config_option -> updates the stub's current mode/model and
 //	                answers with the full configOptions array (as devin does)
 //	session/list -> one canned entry (sessionId S001)
@@ -227,6 +229,12 @@ func main() {
 					"sessionId": sid,
 					"toolCall":  rpc{"toolCallId": "tc1", "title": "run tests"},
 					"options":   []any{rpc{"optionId": "o1", "name": "Allow"}, rpc{"optionId": "o2", "name": "Deny"}},
+				}})
+			}
+			if strings.Contains(text, "ELICIT") {
+				send(rpc{"jsonrpc": "2.0", "id": 911, "method": "elicitation/create", "params": rpc{
+					"sessionId": sid,
+					"message":   "which env should I deploy to?",
 				}})
 			}
 			respond(id, rpc{"stopReason": "end_turn"})
@@ -979,6 +987,124 @@ func TestPermissionTimeout(t *testing.T) {
 	s := readStats(t, stats)
 	if !strings.Contains(s, `"id":910`) || !strings.Contains(s, "cancelled") {
 		t.Fatalf("devin never got the gateway's cancelled reply:\n%s", s)
+	}
+}
+
+// T2.2: an elicitation arriving with zero subscribers must NOT be failed
+// back to devin — it pends like a permission. The re-attaching client
+// receives it (journaled replay covers the pending request), answers, and
+// devin sees exactly one reply.
+func TestElicitationPendsOfflineAndRedelivers(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	// Detach so nobody can see the session when the elicitation arrives —
+	// the lockscreen case. The connection itself stays up for the prompt.
+	a.request(t, 3, "_devingo/detach", rpcMsg{"sessionId": sid})
+	a.awaitID(t, 3, 20*time.Second)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT please"}},
+	})
+	a.awaitID(t, 9, 20*time.Second) // the prompt itself still completes
+
+	// No audience: the gateway must keep the elicitation pending rather
+	// than answering devin with an error.
+	time.Sleep(400 * time.Millisecond)
+	if n := countStats(t, stats, `"id":911`); n != 0 {
+		t.Fatalf("elicitation answered/failed with no client online (%d replies), want pending:\n%s",
+			n, readStats(t, stats))
+	}
+	bridgeHub.mu.Lock()
+	pendingN := len(bridgeHub.sessions[sid].pending)
+	bridgeHub.mu.Unlock()
+	if pendingN != 1 {
+		t.Fatalf("session has %d pending agent requests, want 1", pendingN)
+	}
+
+	// Re-attach from scratch: the journaled request replays to the client.
+	a.request(t, 4, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	a.awaitID(t, 4, 20*time.Second)
+	el := a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	if el["_seq"] == nil {
+		t.Fatal("replayed elicitation missing _seq")
+	}
+
+	// Answer it — devin must receive exactly one reply, on its own id 911.
+	a.send(t, rpcMsg{"jsonrpc": "2.0", "id": el["id"], "result": rpcMsg{
+		"action": "accept", "content": rpcMsg{"env": "staging"},
+	}})
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"id":911`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := countStats(t, stats, `"id":911`); n != 1 {
+		t.Fatalf("devin received %d elicitation replies, want 1:\n%s", n, readStats(t, stats))
+	}
+}
+
+// T2.2: elicitations broadcast to every subscriber (first reply wins), and
+// the timeout cancel takes the elicitation answer shape (action:cancel),
+// not the permission outcome shape.
+func TestElicitationBroadcastAndTimeoutShape(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	oldTTL := *permTTL
+	*permTTL = 600 * time.Millisecond
+	t.Cleanup(func() { *permTTL = oldTTL })
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	b.awaitID(t, 1, 20*time.Second)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT"}},
+	})
+
+	elA := a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	elB := b.awaitMethod(t, "elicitation/create", 20*time.Second)
+	if fmt.Sprint(elA["id"]) != fmt.Sprint(elB["id"]) {
+		t.Fatalf("elicitation reached subscribers with different ids: %v vs %v", elA["id"], elB["id"])
+	}
+
+	// B answers first; A sees the resolution; devin gets exactly one reply.
+	b.send(t, rpcMsg{"jsonrpc": "2.0", "id": elB["id"], "result": rpcMsg{
+		"action": "accept", "content": rpcMsg{"env": "prod"},
+	}})
+	resolved := a.awaitMethod(t, "_devingo/permission_resolved", 20*time.Second)
+	params, _ := resolved["params"].(rpcMsg)
+	if fmt.Sprint(params["requestId"]) != fmt.Sprint(elA["id"]) {
+		t.Fatalf("resolved requestId = %v, want %v", params["requestId"], elA["id"])
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"id":911`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := countStats(t, stats, `"id":911`); n != 1 {
+		t.Fatalf("devin received %d elicitation replies, want 1:\n%s", n, readStats(t, stats))
+	}
+
+	// An UNANSWERED elicitation times out with the elicitation cancel
+	// shape — action:cancel — never the permission outcome object.
+	a.request(t, 10, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT again"}},
+	})
+	a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"action":"cancel"`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	s := readStats(t, stats)
+	if !strings.Contains(s, `"action":"cancel"`) {
+		t.Fatalf("devin never got the elicitation-shaped timeout cancel:\n%s", s)
 	}
 }
 

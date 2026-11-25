@@ -1153,8 +1153,9 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 
 // devinRequest handles an agent->client request: its id is rewritten onto
 // the internal sequence (agent ids could collide with ours), it is journaled
-// when session-scoped, then routed — permission prompts broadcast to every
-// subscriber (first reply wins), other request kinds go to a single client.
+// when session-scoped, then routed — user-answer requests (permissions,
+// elicitations, secret asks) broadcast to every subscriber (first reply
+// wins), other request kinds go to a single client.
 func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 	sid := head.Params.SessionID
 	h.mu.Lock()
@@ -1196,25 +1197,29 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 			}
 		}
 	}
-	// Permissions stay pending across zero subscribers — that's the
-	// lockscreen-resume case. permTTL bounds them either way. The timer is
-	// armed under the lock so no resolve path can Stop a nil timer.
+	// User-answer requests stay pending across zero subscribers — that's
+	// the lockscreen-resume case. permTTL bounds them either way. The
+	// timer is armed under the lock so no resolve path can Stop a nil
+	// timer; its synthesized cancel matches the answer shape the method
+	// expects (devin reads outcome.outcome for permissions, action for
+	// elicitations/secret asks).
 	ar.timer = time.AfterFunc(*permTTL, func() {
-		res, _ := json.Marshal(map[string]any{
-			"outcome": map[string]any{"outcome": "cancelled"},
-		})
-		h.resolveAgentReq(ar, "timeout", resultFrameRaw(ar.devinID, res))
+		h.resolveAgentReq(ar, "timeout",
+			resultFrameRaw(ar.devinID, timeoutAnswerFor(head.Method)))
 	})
-	noAnswer := len(targets) == 0 && head.Method != "session/request_permission"
-	// Offline push: the FIRST permission arriving with no live audience is
-	// worth paging the phone for — later ones ride the same ping
-	// (len(s.pending)==1 means the request just registered is the only one).
-	pushPerm := head.Method == "session/request_permission" && len(targets) == 0 &&
-		(s == nil || len(s.pending) == 1)
+	noAnswer := len(targets) == 0 && !needsUserAnswer(head.Method)
+	// Offline push: the FIRST user-answer request arriving with no live
+	// audience is worth paging the phone for — later ones ride the same
+	// ping (len(s.pending)==1 means the request just registered is the
+	// only one).
+	pushText := ""
+	if len(targets) == 0 && (s == nil || len(s.pending) == 1) {
+		pushText = pushTextFor(head.Method)
+	}
 	h.mu.Unlock()
 
-	if pushPerm {
-		bridgePush.notify("有新审批", true)
+	if pushText != "" {
+		bridgePush.notify(pushText, true)
 	}
 	if noAnswer {
 		// Nothing to hang: nobody can answer fs/terminal-style calls.
@@ -1233,6 +1238,58 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 	}
 }
 
+// needsUserAnswer classifies agent->client requests only a human can
+// answer: permission prompts, elicitation cards (both the final and the
+// draft spelling) and secret asks. Unlike fs/terminal calls they must not
+// be auto-failed when no client is online — the phone may be locked and
+// the answer arrives minutes later; they pend for permTTL, broadcast to
+// every subscriber, and re-deliver on attach like permissions.
+func needsUserAnswer(method string) bool {
+	switch method {
+	case "session/request_permission",
+		"elicitation/create", "session/elicitation",
+		"_cognition.ai/secret/create", "cognition.ai/secret/create":
+		return true
+	}
+	return false
+}
+
+// timeoutAnswerFor renders the cancel a permTTL expiry sends back to the
+// agent, in the shape that method's real answer would take: permissions
+// read result.outcome.outcome, elicitations and secret asks read
+// result.action ("cancel"/"decline" — the app's own dismiss answers).
+func timeoutAnswerFor(method string) json.RawMessage {
+	action := ""
+	switch method {
+	case "elicitation/create", "session/elicitation":
+		action = "cancel"
+	case "_cognition.ai/secret/create", "cognition.ai/secret/create":
+		action = "decline"
+	}
+	if action != "" {
+		res, _ := json.Marshal(map[string]any{"action": action})
+		return res
+	}
+	res, _ := json.Marshal(map[string]any{
+		"outcome": map[string]any{"outcome": "cancelled"},
+	})
+	return res
+}
+
+// pushTextFor is the offline-push text for a user-answer method; "" means
+// the method is not worth paging the phone for.
+func pushTextFor(method string) string {
+	switch method {
+	case "session/request_permission":
+		return "有新审批"
+	case "elicitation/create", "session/elicitation":
+		return "Devin 有问题需要你回答"
+	case "_cognition.ai/secret/create", "cognition.ai/secret/create":
+		return "Devin 需要你提供密钥"
+	}
+	return ""
+}
+
 // agentReqTargetsLocked picks the audience for an agent->client request.
 // During a session/load window everything routes to the loader alone (the
 // traffic is replay addressed to them).
@@ -1247,7 +1304,8 @@ func (h *Hub) agentReqTargetsLocked(s *Session, method string) []*Client {
 	if len(pool) == 0 {
 		return nil
 	}
-	if method == "session/request_permission" {
+	if needsUserAnswer(method) {
+		// Anyone able to see the card may answer it; first reply wins.
 		out := make([]*Client, 0, len(pool))
 		for c := range pool {
 			if !c.dead {
