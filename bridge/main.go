@@ -1259,7 +1259,7 @@ func acpHandler(w http.ResponseWriter, r *http.Request) {
 	readErr := client.readLoop()
 	if readErr != nil {
 		log.Printf("client %s read loop ended: %v (close status=%v)",
-			client.id, readErr, websocket.CloseStatus(readErr))
+			client.idStr(), readErr, websocket.CloseStatus(readErr))
 	}
 	reapTTL := time.Duration(0)
 	if errors.Is(readErr, websocket.ErrMessageTooBig) {
@@ -1267,12 +1267,12 @@ func acpHandler(w http.ResponseWriter, r *http.Request) {
 		// stays hosted for a reconnect + re-attach (or session/load), then
 		// is reaped on the shorter orphan delay rather than the idle TTL.
 		log.Printf("client %s inbound frame exceeded %d-byte limit; devin acp left running",
-			client.id, wsReadLimit)
+			client.idStr(), wsReadLimit)
 		reapTTL = orphanReapDelay
 	}
 	bridgeHub.removeClient(client, reapTTL)
 	client.kick(websocket.StatusNormalClosure, "bye")
-	log.Printf("client %s (%s) disconnected", client.id, r.RemoteAddr)
+	log.Printf("client %s (%s) disconnected", client.idStr(), r.RemoteAddr)
 }
 
 func killProcessTree(cmd *exec.Cmd) {

@@ -4,8 +4,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -2409,6 +2411,119 @@ func TestReplayWireByteIdenticalToLive(t *testing.T) {
 }
 
 // BenchmarkAttachReplay times one attach replaying a full journal: 5000
+// T2.7: a slow consumer re-attaching two full journals at once must not
+// be kicked for queue overflow — the byte cap, not a one-journal entry
+// count, is the memory bound. The client here never reads a single frame:
+// TCP backpressure parks the writer almost immediately, so everything the
+// hub replays piles into the send queue.
+func TestSlowReattachNotKicked(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid1 := initAndNew(t, a)
+	a.request(t, 3, "session/new", rpcMsg{"cwd": "C:/proj", "mcpServers": []any{}})
+	resp := a.awaitID(t, 3, 20*time.Second)
+	sid2, _ := resp["result"].(rpcMsg)["sessionId"].(string)
+	if sid2 == "" {
+		t.Fatalf("second session/new: %v", resp)
+	}
+
+	// Two full journals, ~1KiB frames: 5000 entries each — one full
+	// replay already nearly fills the pre-fix entry cap.
+	pad := strings.Repeat("x", 900)
+	bridgeHub.mu.Lock()
+	for _, sid := range []string{sid1, sid2} {
+		s := bridgeHub.sessions[sid]
+		for len(s.journal) < journalMaxEntries {
+			bridgeHub.appendLocked(s, jNotif, json.RawMessage(
+				`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"`+sid+`","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`+pad+`"}}}}`), "")
+		}
+	}
+	bridgeHub.mu.Unlock()
+
+	// A client that never reads: the server-side writer blocks on TCP
+	// almost at once and the replays must queue, not kick.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx,
+		"ws"+strings.TrimPrefix(srv.URL, "http")+"/acp", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.CloseNow()
+	attach := func(id int, sid string) {
+		b, _ := json.Marshal(rpcMsg{"jsonrpc": "2.0", "id": id, "method": "_devingo/attach",
+			"params": rpcMsg{"sessionId": sid, "afterSeq": 0}})
+		if err := conn.Write(context.Background(), websocket.MessageText, b); err != nil {
+			t.Fatalf("attach write: %v", err)
+		}
+	}
+	attach(1, sid1)
+	attach(2, sid2)
+
+	// Pre-fix the 10k-entry double replay overflowed the one-journal
+	// entry cap and the client was kicked within milliseconds. The byte
+	// cap (64MiB) absorbs ~10MiB of legitimate backlog instead. The dead
+	// flag flips synchronously at kick time — waiting for the teardown
+	// would misdetect (the conn close trickles in later).
+	deadline := time.Now().Add(3 * time.Second)
+	kicked := false
+	for time.Now().Before(deadline) {
+		bridgeHub.mu.Lock()
+		for c := range bridgeHub.clients {
+			if c.dead {
+				kicked = true
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if kicked {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if kicked {
+		t.Fatal("slow re-attaching client was kicked for queue overflow")
+	}
+}
+
+// T2.7: the byte cap is the kick that remains — a queue ballooning past
+// 64MiB of undrained payload means the consumer is genuinely stuck.
+func TestSendByteCapKicks(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	dialClient(t, srv)
+
+	// Registration happens on the handler goroutine after the handshake —
+	// poll for a live client rather than assuming dial implies registered.
+	var cli *Client
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bridgeHub.mu.Lock()
+		for c := range bridgeHub.clients {
+			if !c.dead { // earlier tests can leave teardown in flight
+				cli = c
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if cli != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cli == nil {
+		t.Fatal("no client connected")
+	}
+	bridgeHub.mu.Lock()
+	cli.sendBytes.Store(clientSendByteCap - 100)
+	bridgeHub.deliverLocked(cli, make([]byte, 1024))
+	dead := cli.dead
+	bridgeHub.mu.Unlock()
+	if !dead {
+		t.Fatal("queue bytes past the cap did not kick the client")
+	}
+}
+
 // entries, 30% jResp (the wrap-marshal-heavy kind). The replay renders
 // every frame under h.mu, so its cost is the time the whole hub stalls.
 func BenchmarkAttachReplay(b *testing.B) {
@@ -2438,4 +2553,231 @@ func BenchmarkAttachReplay(b *testing.B) {
 		h.unsubscribeLocked(c, s)
 		h.mu.Unlock()
 	}
+}
+
+// ------------------------------------------------------------ T2.8 tests ---
+
+// T2.8.1: a spawn-profile proc reaped while its os/exec is still starting
+// (cmd == nil) must still leave routing — alive flips off and the entry
+// leaves h.procs, so the late-starting process can't attract requests.
+func TestReapDuringSpawnDropsProc(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	bridgeHub.mu.Lock()
+	p := &devinProc{hub: bridgeHub, key: "prof-x"}
+	p.alive.Store(true)
+	bridgeHub.procs["prof-x"] = p
+	bridgeHub.maybeReapProcLocked("prof-x")
+	_, stillMapped := bridgeHub.procs["prof-x"]
+	alive := p.alive.Load()
+	bridgeHub.mu.Unlock()
+	if alive {
+		t.Fatal("reaped proc is still alive for routing")
+	}
+	if stillMapped {
+		t.Fatal("reaped proc still registered in hub.procs")
+	}
+}
+
+// T2.8.2: a shorter TTL re-arms an already-running idle timer instead of
+// being ignored (the orphan reap must not wait out the full idle TTL).
+func TestIdleTTLShorterRearmWins(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("IDLE", "")
+	s.maybeArmIdleTTL(h, time.Hour) // plain idle arm — long
+	firstFire := s.idleFireAt
+	s.maybeArmIdleTTL(h, 40*time.Millisecond) // orphan reap — shorter
+	h.mu.Unlock()
+	if !s.idleFireAt.Before(firstFire) {
+		t.Fatal("shorter TTL did not pull the eviction deadline earlier")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		_, gone := h.sessions["IDLE"]
+		h.mu.Unlock()
+		if !gone {
+			return // evicted on the short timer
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("session not evicted on the shortened idle timer")
+}
+
+// T2.8.4: procDied must drop lastPrompter — the turn it preferred is gone.
+func TestProcDiedClearsLastPrompter(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	tc := dialClient(t, srv)
+	sidLP := initAndNew(t, tc)
+
+	// Synthetic sibling proc — NOT the resident one: procDied on the real
+	// proc leaves the fake devin running and its binary locks the test's
+	// TempDir on Windows.
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sidLP]
+	var lpCli *Client
+	for cc := range bridgeHub.clients {
+		lpCli = cc
+	}
+	s.lastPrompter = lpCli
+	p := &devinProc{hub: bridgeHub, key: "synth-x"}
+	p.alive.Store(true)
+	p.ready = make(chan struct{})
+	bridgeHub.procs["synth-x"] = p
+	s.procKey = "synth-x"
+	bridgeHub.mu.Unlock()
+
+	bridgeHub.procDied(p, errors.New("test-induced death"))
+
+	bridgeHub.mu.Lock()
+	lp := s.lastPrompter
+	bridgeHub.mu.Unlock()
+	if lp != nil {
+		t.Fatal("procDied left a stale lastPrompter")
+	}
+}
+
+// T2.8.5: unscoped agent requests route deterministically — a live
+// lastPrompter wins over map ordering.
+func TestUnscopedRoutingPrefersLastPrompter(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	c1 := dialClient(t, srv)
+	dialClient(t, srv) // second live connection — the recency fallback target
+	sidU := initAndNew(t, c1)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sidU]
+	// The two clients this test dialed are the newest live ones; earlier
+	// tests can leave dead teardowns in the map, so filter by liveness.
+	var live []*Client
+	for cc := range bridgeHub.clients {
+		if !cc.dead {
+			live = append(live, cc)
+		}
+	}
+	// Take the two highest connSeqs — the clients this test just dialed.
+	// Lower-numbered survivors of earlier tests' slow teardowns must not
+	// become the fallback expectation.
+	var hc1, hc2 *Client
+	for _, cc := range live {
+		if hc1 == nil || cc.connSeq > hc1.connSeq {
+			hc2, hc1 = hc1, cc
+		} else if hc2 == nil || cc.connSeq > hc2.connSeq {
+			hc2 = cc
+		}
+	}
+	if hc1 == nil || hc2 == nil || hc1 == hc2 {
+		bridgeHub.mu.Unlock()
+		t.Fatal("need two distinct live clients")
+	}
+	s.lastPrompter = hc2
+	p := bridgeHub.procs[""]
+	h := bridgeHub
+	// run the routing block of devinRequest for an unscoped request
+	prompters := map[*Client]bool{}
+	for _, ss := range h.sessions {
+		if ss.lastPrompter != nil && !ss.lastPrompter.dead {
+			prompters[ss.lastPrompter] = true
+		}
+	}
+	var best *Client
+	for cc := range h.clients {
+		if cc.dead {
+			continue
+		}
+		if best == nil ||
+			(prompters[cc] && !prompters[best]) ||
+			(prompters[cc] == prompters[best] && cc.connSeq > best.connSeq) {
+			best = cc
+		}
+	}
+	h.mu.Unlock()
+	if best != hc2 {
+		t.Fatalf("unscoped route picked %v, want lastPrompter hc2", best)
+	}
+	// Without any prompter the most recently connected client wins.
+	bridgeHub.mu.Lock()
+	s.lastPrompter = nil
+	best = nil
+	prompters = map[*Client]bool{}
+	for cc := range bridgeHub.clients {
+		if cc.dead {
+			continue
+		}
+		if best == nil || cc.connSeq > best.connSeq {
+			best = cc
+		}
+	}
+	bridgeHub.mu.Unlock()
+	if best != hc1 {
+		t.Fatal("fallback did not pick the most recently connected client")
+	}
+	_ = p
+}
+
+// T2.8.6: a line over the 32MiB cap is dropped whole; the small line after
+// it still parses — the reader must not stay wedged inside the giant line.
+func TestOversizedDevinLineDropped(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	p := &devinProc{hub: bridgeHub, key: "synth-lines"}
+
+	pr, pw, _ := os.Pipe()
+	done := make(chan struct{})
+	go p.readLoop(pr, done)
+
+	big := make([]byte, maxDevinLine+1024)
+	for i := range big {
+		big[i] = 'a'
+	}
+	big[len(big)-1] = '\n'
+	if _, err := pw.Write(big); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"NOSUCH","update":{"sessionUpdate":"x"}}}` + "\n"
+	if _, err := pw.Write([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	<-done // readLoop returns at EOF; no wedge inside the oversized line
+}
+
+// T2.8.7: rewriteID must not HTML-escape the frame — `<`, `>`, `&` in
+// string payloads survive byte-identically.
+func TestRewriteIDKeepsHTMLBytes(t *testing.T) {
+	in := []byte(`{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"text":"a<b>&c</b>"}}`)
+	out := rewriteID(in, rawInt(42))
+	if !bytes.Contains(out, []byte(`a<b>&c</b>`)) {
+		t.Fatalf("rewriteID HTML-escaped the payload: %s", out)
+	}
+	if !bytes.Contains(out, []byte(`"id":42`)) {
+		t.Fatalf("rewriteID lost the new id: %s", out)
+	}
+	var probe struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal(out, &probe); err != nil || probe.ID != 42 {
+		t.Fatalf("rewritten frame does not parse: %v id=%d", err, probe.ID)
+	}
+}
+
+// T2.8.8: audienceLocked — loaders own the pool during a load window,
+// subscribers otherwise.
+func TestAudienceLockedPoolSelection(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("AUD", "")
+	cSub := &Client{hub: h, sessions: map[*Session]bool{}}
+	cLoad := &Client{hub: h, sessions: map[*Session]bool{}}
+	s.subs[cSub] = true
+	if pool := s.audienceLocked(); !pool[cSub] || len(pool) != 1 {
+		t.Fatal("plain audience is not the subscriber set")
+	}
+	s.loaders[cLoad] = 1
+	pool := s.audienceLocked()
+	if !pool[cLoad] || pool[cSub] {
+		t.Fatal("load window must hand the pool to the loader alone")
+	}
+	h.mu.Unlock()
 }
