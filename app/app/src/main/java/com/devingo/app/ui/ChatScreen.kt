@@ -399,7 +399,7 @@ fun ChatScreen(
                 statusText = ui.statusText.ifBlank { ui.error.orEmpty() },
                 running = ui.running && !atBottom,
                 runningDetail = model.runningDetail,
-                turnStartedAtMs = turnTimes[model.lastUserId]?.start ?: 0L,
+                turnStartedAtMs = ui.activeTurnStartMs,
                 queuedCount = queuedPrompts.size,
                 // A7.4: the store's subagent list, wire-reported live count.
                 subagentCount = subagentCount,

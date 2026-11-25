@@ -107,9 +107,9 @@ internal fun formatTokens(n: Long): String = when {
     else -> n.toString()
 }
 
-private fun workDurationLabel(sec: Long): String = when {
-    sec < 60 -> "工作了 $sec 秒"
-    else -> "工作了 ${sec / 60} 分 ${sec % 60} 秒"
+internal fun workDurationLabel(sec: Long, continued: Boolean = false): String {
+    val duration = if (sec < 60) "$sec 秒" else "${sec / 60} 分 ${sec % 60} 秒"
+    return (if (continued) "继续了 " else "工作了 ") + duration
 }
 
 // ---- live thought preview ------------------------------------------------------
@@ -701,7 +701,7 @@ private fun WorkRow(
                     Text(
                         // t3code "Worked for Xs · N steps" — both when known.
                         timing?.durationSec?.let {
-                            workDurationLabel(it) +
+                            workDurationLabel(it, continued = turn.user?.steered == true) +
                                 if (items.isNotEmpty()) " · ${items.size} 步" else ""
                         } ?: "查看过程 · ${items.size} 步",
                         style = MaterialTheme.typography.labelLarge,

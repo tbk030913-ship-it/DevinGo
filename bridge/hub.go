@@ -2347,6 +2347,7 @@ func (h *Hub) removeClient(c *Client, reapTTL time.Duration) {
 func (h *Hub) addClient(c *Client) {
 	h.mu.Lock()
 	h.clientSeq++
+	c.connSeq = h.clientSeq
 	if c.id.Load() == nil {
 		c.id.Store("c-" + strconv.FormatInt(h.clientSeq, 10))
 	}
