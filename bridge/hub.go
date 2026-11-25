@@ -54,10 +54,16 @@ const (
 	// devinCallTimeout bounds the gateway's own calls into devin
 	// (session/list for _devingo/sessions, session/close on eviction).
 	devinCallTimeout = 45 * time.Second
-	// clientSendBuffer must exceed the journal cap so a full attach replay
-	// fits the queue; a consumer that still overflows gets kicked and must
-	// re-attach (journal keeps the missed events).
-	clientSendBuffer = journalMaxEntries + 512
+	// clientSendBuffer is the entry-count backstop of one client's send
+	// queue — sized for several full journal replays so a reconnecting
+	// client re-attaching multiple sessions at once is not kicked for a
+	// legitimate backlog (T2.7). The real memory bound is the byte cap.
+	clientSendBuffer = 4*journalMaxEntries + 512
+	// clientSendByteCap bounds the queued BYTES per client. 64MiB covers
+	// eight maximal journal replays; a consumer that still overflows is
+	// genuinely stuck — it gets kicked and must re-attach (the journal
+	// keeps what it missed).
+	clientSendByteCap = 64 << 20
 )
 
 // journal kinds.
@@ -78,6 +84,15 @@ type journalEntry struct {
 	// prompt-result (a turn boundary) from any other session-scoped call's
 	// response — an unrelated error frame is NOT a turn end.
 	method string
+	// Delivery wires rendered once at journal time: seqed is the frame
+	// with "_seq" spliced in; wrapped (jResp only) is the _devingo/event
+	// re-envelope for non-requester audiences. Attach replays stream up to
+	// journalMaxEntries of these under h.mu — pre-rendering turns the
+	// per-entry cost from two json.Marshal round-trips into a channel
+	// send, so the lock is held for microseconds per entry instead of
+	// microseconds of marshaling per entry.
+	seqed   []byte
+	wrapped []byte
 }
 
 // agentReq is an unanswered agent->client request (a permission prompt or a
@@ -124,7 +139,11 @@ type callResult struct {
 // agent-side — session/load re-hosts them).
 type Session struct {
 	id           string
-	running      int // in-flight session/prompt count (a turn per request)
+	running      int   // in-flight session/prompt count (a turn per request)
+	turnStartedAt int64 // Unix ms when running last went 0 -> 1; 0 when idle.
+	                    // Kept across mid-turn prompt accruals (1 -> 2) so a
+	                    // reconnecting client times the turn from its real
+	                    // start, not from when it attached (C1 / T6.2).
 	inflight     int // in-flight session-scoped requests of any method
 	subs         map[*Client]bool
 	loaders      map[*Client]int // in-flight session/load refcount per client; replay routes only to them
@@ -133,12 +152,38 @@ type Session struct {
 	journal      []journalEntry  // ring: oldest at index 0
 	jBytes       int
 	nextSeq      uint64 // 1-based; entry seq == nextSeq-1 after append
+	// Journal epoch (T2.4): a session/load re-hosting an already-journaled
+	// session replays the SAME history — appending it would double every
+	// transcript. The journal is cleared at load start instead and the
+	// replay becomes the new canonical history. Seqs keep climbing across
+	// epochs (never restart at 1) so pre-reset cursors stay below every
+	// new entry: an old client's incremental re-attach replays the full
+	// fresh epoch — duplicates, but no worse than the pre-fix behavior —
+	// while a reset-aware client re-reads from afterSeq=0. epochStart is
+	// the first seq of the current epoch; a cursor older than that is
+	// servable exactly while the ring still reaches back to it.
+	epoch      uint64
+	epochStart uint64
+	loadReset  bool // a reset happened for the in-flight load(s); consumed by the next resync
 	pending      map[int64]*agentReq
 	lastInfo     json.RawMessage // last session/new|load result (configOptions etc.), kept current by syncConfigLocked
 	lastPrompter *Client         // preferred target for non-permission agent requests
 	idleSince    time.Time       // when it last became idle (no subs/in-flight/pending)
 	idleTimer    *time.Timer
+	idleFireAt   time.Time     // deadline the current timer fires at — a shorter TTL pulls it earlier
+	idleTTL      time.Duration // grace actually armed — the eviction log prints this, not the flag default
+	// Prompt-stall watchdog (T2.3): lastDevinActivity stamps every devin
+	// frame scoped to this session; stallTimer is armed while a prompt is
+	// in flight. devin silent for a whole -prompt-stall window means the
+	// turn is wedged — running would never count down otherwise.
+	lastDevinActivity time.Time
+	stallTimer        *time.Timer
 }
+
+// stallCancelGrace is how long devin gets to answer the prompt after the
+// watchdog's session/cancel before the hub synthesizes the failure. A var
+// so tests can shrink it; not a flag — the stall duration is the tunable.
+var stallCancelGrace = 60 * time.Second
 
 // devinProc is one resident `devin acp` process. The "" profile is the
 // default process spawned on first demand; any other key (agentType +
@@ -363,21 +408,49 @@ func (p *devinProc) run() {
 		// same way (devin-strings.txt).
 		cmd.Env = append(os.Environ(), "DEVIN_REFUSAL_FALLBACK="+p.refusalFallback)
 	}
-	cmd.Stderr = &stderrLogger{}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		p.failInit(fmt.Errorf("stdin pipe: %w", err))
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
+	// stdout/stderr are parent's own os.Pipe pairs handed to the child as
+	// *os.File — with StdoutPipe/cmd.Stderr-as-Writer, Wait would block on
+	// Go's copying goroutines, which grandchildren inheriting the handles
+	// (npx, MCP servers — the runDevinOutput lesson) hold open long after
+	// devin itself died, wedging procDied and s.running with them. Direct
+	// files make Wait return at process exit; the read ends are ours to
+	// drain and close (T2.1).
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		p.failInit(fmt.Errorf("stdout pipe: %w", err))
 		return
 	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		p.failInit(fmt.Errorf("stderr pipe: %w", err))
+		return
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		stderrR.Close()
+		stderrW.Close()
+		p.failInit(fmt.Errorf("stdin pipe: %w", err))
+		return
+	}
 	if err := cmd.Start(); err != nil {
+		stdoutR.Close()
+		stdoutW.Close()
+		stderrR.Close()
+		stderrW.Close()
 		p.failInit(fmt.Errorf("start %s acp: %w", *devinBin, err))
 		return
 	}
+	// The parent's write ends close immediately after Start — EOF on the
+	// read ends then means the child (and every inheriting grandchild) is
+	// done writing.
+	stdoutW.Close()
+	stderrW.Close()
 	p.hub.mu.Lock()
 	p.cmd, p.stdin, p.pid = cmd, stdin, cmd.Process.Pid
 	p.hub.mu.Unlock()
@@ -387,8 +460,12 @@ func (p *devinProc) run() {
 		log.Printf("[%d] devin acp started (agentType=%q refusalFallback=%q)",
 			p.pid, p.agentType, p.refusalFallback)
 	}
-	go p.readLoop(stdout)
-	go p.watch(cmd)
+	readDone := make(chan struct{})
+	go p.readLoop(stdoutR, readDone)
+	go func() {
+		_, _ = io.Copy(&stderrLogger{}, stderrR)
+	}()
+	go p.watch(cmd, readDone, stdoutR, stderrR)
 
 	if _, err := p.hub.callDevin(p, initReadyTimeout, "initialize", gatewayInitParams()); err != nil {
 		p.failInit(fmt.Errorf("gateway initialize: %w", err))
@@ -501,27 +578,65 @@ func (p *devinProc) failInit(err error) {
 	p.hub.procDied(p, err)
 }
 
-func (p *devinProc) readLoop(stdout io.Reader) {
+// maxDevinLine bounds one NDJSON line off devin's stdout. Frames are
+// small by design (chunks stream), but a wedged or hostile process could
+// otherwise grow one "line" until the bridge OOMs; oversized lines are
+// dropped whole and logged.
+const maxDevinLine = 32 << 20
+
+func (p *devinProc) readLoop(stdout io.Reader, done chan<- struct{}) {
+	defer close(done)
 	br := bufio.NewReaderSize(stdout, 1<<20)
+	var line []byte
+	oversized := false
 	for {
-		line, err := br.ReadBytes('\n')
-		trimmed := strings.TrimRight(string(line), "\r\n")
-		if trimmed != "" {
-			p.hub.onDevinLine(p, []byte(trimmed))
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 && !oversized {
+			if len(line)+len(frag) > maxDevinLine {
+				oversized = true
+				line = nil
+				log.Printf("[%d] devin emitted a line over %dMiB; dropping it", p.pid, maxDevinLine>>20)
+			} else {
+				line = append(line, frag...)
+			}
 		}
-		if err != nil {
-			return // watcher reports the exit
+		if err != bufio.ErrBufferFull {
+			// A complete line (or the stream's tail): dispatch it
+			// zero-copy — the backing array is abandoned below, never
+			// reused, so queued frames can't be overwritten.
+			if trimmed := bytes.TrimRight(line, "\r\n"); !oversized && len(trimmed) > 0 {
+				p.hub.onDevinLine(p, trimmed)
+			}
+			line = nil
+			oversized = false
+			if err != nil {
+				return // EOF or a real read error — the watcher reports the exit
+			}
 		}
 	}
 }
 
-func (p *devinProc) watch(cmd *exec.Cmd) {
+func (p *devinProc) watch(cmd *exec.Cmd, readDone <-chan struct{}, stdoutR, stderrR *os.File) {
 	err := cmd.Wait()
+	// stdout's tail must reach clients before the death is announced: the
+	// final frames (often the last prompt's real result) can still sit in
+	// the pipe when Wait returns. EOF normally lands right behind the
+	// exit; grandchildren inheriting the write end can stall it forever,
+	// so the drain is bounded — correctness of the death signal wins.
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+	}
 	if err != nil {
 		p.hub.procDied(p, fmt.Errorf("devin acp exited: %w", err))
 	} else {
 		p.hub.procDied(p, errors.New("devin acp exited"))
 	}
+	// Unblock readers still parked on the pipes — a grandchild may hold
+	// the write ends open long after death. Process state is already
+	// final; lingering goroutines would only leak.
+	stdoutR.Close()
+	stderrR.Close()
 }
 
 // procDied fails everything parked on the dead process and turns every
@@ -575,8 +690,11 @@ func (h *Hub) procDied(p *devinProc, cause error) {
 		}
 		s.inflight = 0
 		s.loaders = map[*Client]int{}
+		s.lastPrompter = nil // the turn it preferred died with the proc
+		s.stopStallTimerLocked()
 		if s.running > 0 {
 			s.running = 0
+			s.turnStartedAt = 0
 			h.broadcastTurnStateLocked(s)
 		}
 		h.broadcastJournalLocked(s, markerFrame("_devingo/agent_dead",
@@ -604,7 +722,7 @@ func (h *Hub) handleFrame(c *Client, data []byte) {
 	if !ok {
 		// Never forward a malformed frame: devin would drop it while any
 		// request it appeared to carry stays registered forever.
-		log.Printf("client %s sent malformed frame; dropped: %s", c.id, truncStr(string(data), 120))
+		log.Printf("client %s sent malformed frame; dropped: %s", c.idStr(), truncStr(string(data), 120))
 		return
 	}
 	h.dispatchFrame(c, data, head)
@@ -782,12 +900,27 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 				cr.promptCounted = true
 				s.running++
 				s.lastPrompter = c
+				s.armStallLocked(h)
 				if s.running == 1 {
+					s.turnStartedAt = time.Now().UnixMilli()
 					h.broadcastTurnStateLocked(s)
 				}
 			}
 		case "session/load":
 			s.loaders[c]++
+			if len(s.journal) > 0 {
+				// Re-load of an already-journaled session: devin's replay
+				// IS the same history — appending it would double every
+				// transcript. Clear the journal so the replay becomes the
+				// new canonical epoch (T2.4); seqs keep climbing so old
+				// cursors stay serviceable, and the resync at load end
+				// carries reset:true for epoch-aware clients.
+				s.journal = nil
+				s.jBytes = 0
+				s.epoch++
+				s.epochStart = s.nextSeq
+				s.loadReset = true
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -806,6 +939,8 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 						s.lastPrompter = nil
 					}
 					if s.running == 0 {
+						s.turnStartedAt = 0
+						s.stopStallTimerLocked()
 						h.broadcastTurnStateLocked(s)
 					}
 				}
@@ -839,12 +974,12 @@ func (h *Hub) clientResponse(c *Client, data []byte, head rpcHead) {
 			// the session's audience (subscribers + loaders — the same
 			// pool agentReqTargetsLocked routes to) must not resolve the
 			// request or consume it from the real audience.
-			log.Printf("client %s answered foreign session request %d; dropped", c.id, n)
+			log.Printf("client %s answered foreign session request %d; dropped", c.idStr(), n)
 			ar = nil
 		case ar.session == nil && ar.target != nil && ar.target != c:
 			// Unscoped requests route to exactly one client; only it may
 			// answer.
-			log.Printf("client %s answered unscoped request %d routed to another client; dropped", c.id, n)
+			log.Printf("client %s answered unscoped request %d routed to another client; dropped", c.idStr(), n)
 			ar = nil
 		}
 	}
@@ -943,7 +1078,11 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 	delete(h.pendingClient, n)
 	h.mu.Unlock()
 	if cr == nil {
-		return // client gave up / timed out
+		// Matched nothing pending: the requester gave up, the gateway's
+		// own call timed out, or the stall watchdog already synthesized
+		// the failure — this response is too late either way.
+		log.Printf("devin pid %d response id %d matched no pending request; dropped (late or superseded)", p.pid, n)
+		return
 	}
 	if cr.waiter != nil {
 		cr.waiter <- callResult{frame: append([]byte(nil), line...)}
@@ -992,12 +1131,15 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 	// gone) session after a delete+lazy-recreate edge.
 	if cr.session != nil {
 		cr.session.inflight--
+		cr.session.lastDevinActivity = time.Now()
 		if cr.promptCounted {
 			cr.session.running--
 			if cr.session.lastPrompter == cr.client {
 				cr.session.lastPrompter = nil
 			}
 			if cr.session.running == 0 {
+				cr.session.turnStartedAt = 0
+				cr.session.stopStallTimerLocked()
 				h.broadcastTurnStateLocked(cr.session)
 			}
 			// Offline push: a turn that just ended with no live audience
@@ -1050,8 +1192,17 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			// and failure alike; journaled so a kicked/reconnecting
 			// subscriber sees the same hint. The loader itself is excluded
 			// — it already holds the full replay.
-			h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync",
-				map[string]any{"sessionId": s.id}), cr.client)
+			// reset:true (T2.4) marks a load that restarted the journal
+			// epoch — incremental cursors would duplicate the transcript;
+			// epoch-aware clients re-read from afterSeq=0 instead. Only a
+			// SUCCESSFUL load claims the reset: a failed one leaves
+			// pre-reset transcripts the best available copy.
+			params := map[string]any{"sessionId": s.id, "epoch": s.epoch}
+			if s.loadReset && !failed {
+				params["reset"] = true
+			}
+			s.loadReset = false
+			h.broadcastJournalLocked(s, markerFrame("_devingo/session_resync", params), cr.client)
 		}
 	case "session/delete":
 		if !failed {
@@ -1075,12 +1226,12 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 		return
 	}
 	entry := h.appendLocked(s, jResp, raw, cr.method)
-	h.deliverLocked(cr.client, withSeq(entry))
+	h.deliverLocked(cr.client, entry.seqed)
 	// Other subscribers learn the turn state changed via the wrapped copy.
-	if wrapped := wrapEventFrame(s.id, entry); len(wrapped) > 0 {
+	if len(entry.wrapped) > 0 {
 		for sub := range s.subs {
 			if sub != cr.client {
-				h.deliverLocked(sub, wrapped)
+				h.deliverLocked(sub, entry.wrapped)
 			}
 		}
 	}
@@ -1089,8 +1240,9 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 
 // devinRequest handles an agent->client request: its id is rewritten onto
 // the internal sequence (agent ids could collide with ours), it is journaled
-// when session-scoped, then routed — permission prompts broadcast to every
-// subscriber (first reply wins), other request kinds go to a single client.
+// when session-scoped, then routed — user-answer requests (permissions,
+// elicitations, secret asks) broadcast to every subscriber (first reply
+// wins), other request kinds go to a single client.
 func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 	sid := head.Params.SessionID
 	h.mu.Lock()
@@ -1115,41 +1267,65 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 
 	var s *Session
 	var targets []*Client
+	var reqEntry journalEntry
 	if sid != "" {
 		s = h.getSessionLocked(sid, p.key)
+		s.lastDevinActivity = time.Now()
 		ar.session = s
 		s.pending[internal] = ar
-		entry := h.appendLocked(s, jReq, wire, "")
-		ar.seq = entry.seq
+		reqEntry = h.appendLocked(s, jReq, wire, "")
+		ar.seq = reqEntry.seq
 		targets = h.agentReqTargetsLocked(s, head.Method)
 	} else {
-		for c := range h.clients {
-			if !c.dead {
-				ar.target = c // unscoped: routed to exactly one answerer
-				targets = []*Client{c}
-				break
+		// Unscoped: routed to exactly one answerer. Map iteration order
+		// is random, so pick deterministically instead — a session's
+		// lastPrompter first (the interactive user is the right one to
+		// ask), then the most recently connected client.
+		prompters := map[*Client]bool{}
+		for _, s := range h.sessions {
+			if s.lastPrompter != nil && !s.lastPrompter.dead {
+				prompters[s.lastPrompter] = true
 			}
 		}
+		var best *Client
+		for c := range h.clients {
+			if c.dead {
+				continue
+			}
+			if best == nil ||
+				(prompters[c] && !prompters[best]) ||
+				(prompters[c] == prompters[best] && c.connSeq > best.connSeq) {
+				best = c
+			}
+		}
+		if best != nil {
+			ar.target = best
+			targets = []*Client{best}
+		}
 	}
-	// Permissions stay pending across zero subscribers — that's the
-	// lockscreen-resume case. permTTL bounds them either way. The timer is
-	// armed under the lock so no resolve path can Stop a nil timer.
+	// User-answer requests stay pending across zero subscribers — that's
+	// the lockscreen-resume case. permTTL bounds them either way. The
+	// timer is armed under the lock so no resolve path can Stop a nil
+	// timer; its synthesized cancel matches the answer shape the method
+	// expects (devin reads outcome.outcome for permissions, action for
+	// elicitations/secret asks).
 	ar.timer = time.AfterFunc(*permTTL, func() {
-		res, _ := json.Marshal(map[string]any{
-			"outcome": map[string]any{"outcome": "cancelled"},
-		})
-		h.resolveAgentReq(ar, "timeout", resultFrameRaw(ar.devinID, res))
+		h.resolveAgentReq(ar, "timeout",
+			resultFrameRaw(ar.devinID, timeoutAnswerFor(head.Method)))
 	})
-	noAnswer := len(targets) == 0 && head.Method != "session/request_permission"
-	// Offline push: the FIRST permission arriving with no live audience is
-	// worth paging the phone for — later ones ride the same ping
-	// (len(s.pending)==1 means the request just registered is the only one).
-	pushPerm := head.Method == "session/request_permission" && len(targets) == 0 &&
-		(s == nil || len(s.pending) == 1)
+	noAnswer := len(targets) == 0 && !needsUserAnswer(head.Method)
+	// Offline push: the FIRST user-answer request arriving with no live
+	// audience is worth paging the phone for — later ones ride the same
+	// ping (len(s.pending)==1 means the request just registered is the
+	// only one).
+	pushText := ""
+	if len(targets) == 0 && (s == nil || len(s.pending) == 1) {
+		pushText = pushTextFor(head.Method)
+	}
 	h.mu.Unlock()
 
-	if pushPerm {
-		bridgePush.notify("有新审批", true)
+	if pushText != "" {
+		bridgePush.notify(pushText, true)
 	}
 	if noAnswer {
 		// Nothing to hang: nobody can answer fs/terminal-style calls.
@@ -1163,27 +1339,73 @@ func (h *Hub) devinRequest(p *devinProc, line []byte, head rpcHead) {
 		}
 		return
 	}
-	wireOut := withSeq(journalEntry{seq: ar.seq, frame: ar.frame})
 	for _, c := range targets {
-		h.deliver(c, wireOut)
+		h.deliver(c, reqEntry.seqed)
 	}
+}
+
+// needsUserAnswer classifies agent->client requests only a human can
+// answer: permission prompts, elicitation cards (both the final and the
+// draft spelling) and secret asks. Unlike fs/terminal calls they must not
+// be auto-failed when no client is online — the phone may be locked and
+// the answer arrives minutes later; they pend for permTTL, broadcast to
+// every subscriber, and re-deliver on attach like permissions.
+func needsUserAnswer(method string) bool {
+	switch method {
+	case "session/request_permission",
+		"elicitation/create", "session/elicitation",
+		"_cognition.ai/secret/create", "cognition.ai/secret/create":
+		return true
+	}
+	return false
+}
+
+// timeoutAnswerFor renders the cancel a permTTL expiry sends back to the
+// agent, in the shape that method's real answer would take: permissions
+// read result.outcome.outcome, elicitations and secret asks read
+// result.action ("cancel"/"decline" — the app's own dismiss answers).
+func timeoutAnswerFor(method string) json.RawMessage {
+	action := ""
+	switch method {
+	case "elicitation/create", "session/elicitation":
+		action = "cancel"
+	case "_cognition.ai/secret/create", "cognition.ai/secret/create":
+		action = "decline"
+	}
+	if action != "" {
+		res, _ := json.Marshal(map[string]any{"action": action})
+		return res
+	}
+	res, _ := json.Marshal(map[string]any{
+		"outcome": map[string]any{"outcome": "cancelled"},
+	})
+	return res
+}
+
+// pushTextFor is the offline-push text for a user-answer method; "" means
+// the method is not worth paging the phone for.
+func pushTextFor(method string) string {
+	switch method {
+	case "session/request_permission":
+		return "有新审批"
+	case "elicitation/create", "session/elicitation":
+		return "Devin 有问题需要你回答"
+	case "_cognition.ai/secret/create", "cognition.ai/secret/create":
+		return "Devin 需要你提供密钥"
+	}
+	return ""
 }
 
 // agentReqTargetsLocked picks the audience for an agent->client request.
 // During a session/load window everything routes to the loader alone (the
 // traffic is replay addressed to them).
 func (h *Hub) agentReqTargetsLocked(s *Session, method string) []*Client {
-	pool := s.subs
-	if len(s.loaders) > 0 {
-		pool = make(map[*Client]bool, len(s.loaders))
-		for c := range s.loaders {
-			pool[c] = true
-		}
-	}
+	pool := s.audienceLocked()
 	if len(pool) == 0 {
 		return nil
 	}
-	if method == "session/request_permission" {
+	if needsUserAnswer(method) {
+		// Anyone able to see the card may answer it; first reply wins.
 		out := make([]*Client, 0, len(pool))
 		for c := range pool {
 			if !c.dead {
@@ -1204,16 +1426,25 @@ func (h *Hub) agentReqTargetsLocked(s *Session, method string) []*Client {
 	return nil
 }
 
-// hasAudienceLocked reports whether any live client can see this session's
-// traffic right now — the same pool agentReqTargetsLocked routes to:
-// subscribers, plus loaders during a load window.
-func (s *Session) hasAudienceLocked() bool {
-	for c := range s.subs {
-		if !c.dead {
-			return true
+// audienceLocked is THE delivery-pool selection for session traffic:
+// during a session/load window the loader owns the pool alone — the
+// traffic is replay addressed to them — otherwise it is the subscribers.
+// (T2.8: this used to be copy-pasted at three call sites.)
+func (s *Session) audienceLocked() map[*Client]bool {
+	if len(s.loaders) > 0 {
+		pool := make(map[*Client]bool, len(s.loaders))
+		for c := range s.loaders {
+			pool[c] = true
 		}
+		return pool
 	}
-	for c := range s.loaders {
+	return s.subs
+}
+
+// hasAudienceLocked reports whether any live client can see this session's
+// traffic right now — the same pool audienceLocked routes to.
+func (s *Session) hasAudienceLocked() bool {
+	for c := range s.audienceLocked() {
 		if !c.dead {
 			return true
 		}
@@ -1234,8 +1465,14 @@ func (h *Hub) devinNotification(p *devinProc, line []byte, head rpcHead) {
 		return
 	}
 	s := h.getSessionLocked(sid, p.key)
+	s.lastDevinActivity = time.Now()
 	entry := h.appendLocked(s, jNotif, line, "")
-	if head.Method == "session/update" {
+	// session/update is the hot path of streaming — one per chunk — so
+	// the config-sync parse is gated on a cheap substring prefilter;
+	// anything else skips the unmarshal entirely.
+	if head.Method == "session/update" &&
+		(bytes.Contains(line, []byte("config_option_update")) ||
+			bytes.Contains(line, []byte("current_mode_update"))) {
 		var env struct {
 			Params struct {
 				Update struct {
@@ -1250,16 +1487,8 @@ func (h *Hub) devinNotification(p *devinProc, line []byte, head rpcHead) {
 			s.syncConfigLocked(env.Params.Update.sessionConfigPatch)
 		}
 	}
-	wire := withSeq(entry)
-	pool := s.subs
-	if len(s.loaders) > 0 {
-		pool = make(map[*Client]bool, len(s.loaders))
-		for c := range s.loaders {
-			pool[c] = true
-		}
-	}
-	for c := range pool {
-		h.deliverLocked(c, wire)
+	for c := range s.audienceLocked() {
+		h.deliverLocked(c, entry.seqed)
 	}
 	// A lazily-created session (foreign sid) has nobody to keep it alive —
 	// arm the idle grace so it doesn't linger forever. For hosted sessions
@@ -1443,9 +1672,9 @@ func (h *Hub) devingoMethod(c *Client, data []byte, head rpcHead) {
 	case "_devingo/hello":
 		h.mu.Lock()
 		if params.ClientID != "" {
-			c.id = params.ClientID
+			c.id.Store(params.ClientID)
 		}
-		clientID := c.id
+		clientID := c.idStr()
 		h.mu.Unlock()
 		res, _ := json.Marshal(map[string]any{
 			"clientId": clientID,
@@ -1574,19 +1803,33 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		return
 	}
 	// The client's cursor is unservable two ways: the journal no longer
-	// reaches back that far (afterSeq==0 counts too once the ring has been
-	// cut — only a still-intact journal, earliestSeq == 1, may replay-all),
-	// or the cursor sits PAST the high-water mark. afterSeq >= nextSeq is
-	// unreachable within one epoch — every seq the client saw was journaled
-	// here — so it can only reference a dead journal: the session was
-	// evicted and lazily re-created (nextSeq restarted at 1), or the whole
-	// bridge restarted. Replaying nothing would diverge silently AND pin
-	// the client's live floor above the new epoch's seqs.
-	if s.earliestSeq() > afterSeq+1 || afterSeq >= s.nextSeq {
-		h.deliverLocked(c, resultFrameRaw(id, mustJSON(map[string]any{
+	// reaches back that far, or the cursor sits PAST the high-water mark.
+	// afterSeq >= nextSeq is unreachable within one epoch — every seq the
+	// client saw was journaled here — so it can only reference a dead
+	// journal: the session was evicted and lazily re-created (nextSeq
+	// restarted at 1), or the whole bridge restarted. Replaying nothing
+	// would diverge silently AND pin the client's live floor above the
+	// new epoch's seqs.
+	// The reach-back floor is max(afterSeq+1, epochStart): a cursor from
+	// before the current epoch (T2.4 load reset) only needs the journal
+	// intact back to the epoch's first entry — the fresh epoch supersedes
+	// the client's whole pre-reset history, so serving it replays exactly
+	// the new canonical transcript (afterSeq=0 included). Within the
+	// epoch the floor degenerates to the cursor itself, the plain
+	// truncation check.
+	floor := afterSeq + 1
+	if s.epochStart > floor {
+		floor = s.epochStart
+	}
+	if s.earliestSeq() > floor || afterSeq >= s.nextSeq {
+		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
 			"running": s.running > 0,
-		})))
+		}
+		if s.running > 0 {
+			res["turnStartedAt"] = s.turnStartedAt
+		}
+		h.deliverLocked(c, resultFrameRaw(id, mustJSON(res)))
 		return
 	}
 	// A session the hub never hosted — its entry was lazily created by
@@ -1597,10 +1840,14 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	// whose own session/load is still in flight is exempt: the response
 	// subscribes it anyway.
 	if len(s.lastInfo) == 0 && s.loaders[c] == 0 {
-		h.deliverLocked(c, resultFrameRaw(id, mustJSON(map[string]any{
+		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": s.nextSeq - 1,
 			"running": s.running > 0,
-		})))
+		}
+		if s.running > 0 {
+			res["turnStartedAt"] = s.turnStartedAt
+		}
+		h.deliverLocked(c, resultFrameRaw(id, mustJSON(res)))
 		return
 	}
 	h.subscribeLocked(c, s)
@@ -1618,6 +1865,11 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		"running":           s.running > 0,
 		"lastSeq":           s.nextSeq - 1,
 		"pendingPermission": len(s.pending) > 0,
+	}
+	if s.running > 0 {
+		// Optional on the wire (C1): old bridges simply omit it, and old
+		// clients ignore it — both directions keep working.
+		res["turnStartedAt"] = s.turnStartedAt
 	}
 	if len(s.lastInfo) > 0 {
 		res["session"] = s.lastInfo
@@ -1654,12 +1906,14 @@ func (h *Hub) detach(c *Client, id json.RawMessage, sid string) {
 
 // replayWireLocked renders a journal entry for a re-attaching client:
 // request/notification frames verbatim with _seq, client-request results
-// wrapped as _devingo/event (their ids belong to other connections).
+// wrapped as _devingo/event (their ids belong to other connections). Both
+// wires were rendered once at journal time — replaying a full ring no
+// longer re-marshals every entry under h.mu.
 func (h *Hub) replayWireLocked(s *Session, e journalEntry) []byte {
 	if e.kind == jResp {
-		return wrapEventFrame(s.id, e)
+		return e.wrapped
 	}
-	return withSeq(e)
+	return e.seqed
 }
 
 // ------------------------------------------------------------ sessions ---
@@ -1677,13 +1931,15 @@ func (h *Hub) getSessionLocked(sid, procKey string) *Session {
 		h.evictOldestIdleLocked()
 	}
 	s := &Session{
-		id:        sid,
-		procKey:   procKey,
-		subs:      map[*Client]bool{},
-		loaders:   map[*Client]int{},
-		pending:   map[int64]*agentReq{},
-		nextSeq:   1,
-		idleSince: time.Now(),
+		id:         sid,
+		procKey:    procKey,
+		subs:       map[*Client]bool{},
+		loaders:    map[*Client]int{},
+		pending:    map[int64]*agentReq{},
+		nextSeq:    1,
+		epoch:      1,
+		epochStart: 1,
+		idleSince:  time.Now(),
 	}
 	h.sessions[sid] = s
 	return s
@@ -1705,15 +1961,21 @@ func (s *Session) hasEntry(seq uint64) bool {
 }
 
 // appendLocked journals one frame, evicting the oldest entries past the
-// ring caps. Pending approvals keep their own copy in agentReq.frame, so
-// eviction never strands an unanswered request.
+// ring caps — but never the entry just written: a single frame bigger
+// than journalMaxBytes would otherwise evict the entire ring including
+// itself, wiping the journal. Pending approvals keep their own copy in
+// agentReq.frame, so eviction never strands an unanswered request.
 func (h *Hub) appendLocked(s *Session, kind byte, frame json.RawMessage, method string) journalEntry {
 	e := journalEntry{seq: s.nextSeq, kind: kind, method: method,
 		frame: append(json.RawMessage(nil), frame...)}
+	e.seqed = withSeq(e)
+	if kind == jResp {
+		e.wrapped = wrapEventFrame(s.id, e)
+	}
 	s.nextSeq++
 	s.journal = append(s.journal, e)
 	s.jBytes += len(e.frame)
-	for len(s.journal) > 0 &&
+	for len(s.journal) > 1 &&
 		(len(s.journal) > journalMaxEntries || s.jBytes > journalMaxBytes) {
 		s.jBytes -= len(s.journal[0].frame)
 		// Zero the slot before reslicing: the backing array stays
@@ -1730,17 +1992,9 @@ func (h *Hub) appendLocked(s *Session, kind byte, frame json.RawMessage, method 
 // just resolved the approval). Used for permission_resolved / agent_dead.
 func (h *Hub) broadcastJournalLocked(s *Session, frame json.RawMessage, except *Client) {
 	entry := h.appendLocked(s, jNotif, frame, "")
-	wire := withSeq(entry)
-	for c := range s.subs {
+	for c := range s.audienceLocked() {
 		if c != except {
-			h.deliverLocked(c, wire)
-		}
-	}
-	// Loaders too: during a load window they own the delivery pool, and a
-	// loader must still see live permission_resolved/agent_dead markers.
-	for c := range s.loaders {
-		if c != except && !s.subs[c] {
-			h.deliverLocked(c, wire)
+			h.deliverLocked(c, entry.seqed)
 		}
 	}
 }
@@ -1772,6 +2026,7 @@ func (h *Hub) dropSessionLocked(s *Session, sendClose bool) {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
 	}
+	s.stopStallTimerLocked()
 	for _, ar := range s.pending {
 		delete(h.pendingAgent, ar.id)
 		ar.timer.Stop()
@@ -1820,6 +2075,15 @@ func (h *Hub) maybeReapProcLocked(key string) {
 		return // ops still parked behind the handshake
 	}
 	log.Printf("spawn-profile proc %q idle; stopping (pid %d)", key, p.pid)
+	// Stop the routing first: while the spawn is still in flight p.cmd is
+	// nil and killProcessTree is a no-op — left alive, the entry would
+	// keep attracting new requests and the eventual process would leak.
+	// Marked dead here, a late start instead fails its first gateway
+	// write and tears itself down via failInit.
+	p.alive.Store(false)
+	if h.procs[key] == p {
+		delete(h.procs, key)
+	}
 	go killProcessTree(p.cmd)
 }
 
@@ -1837,15 +2101,27 @@ func (s *Session) maybeArmIdleTTL(h *Hub, ttl time.Duration) {
 		return
 	}
 	if s.idleTimer != nil {
-		return // already counting down
+		// Already counting down — but a shorter grace (the orphan reap)
+		// must still pull the eviction earlier; a longer one never
+		// extends it. idleSince stays at the moment the session became
+		// idle, so the deadline is measured from idle, not from now.
+		fireAt := s.idleSince.Add(ttl)
+		if fireAt.Before(s.idleFireAt) {
+			s.idleFireAt = fireAt
+			s.idleTTL = ttl
+			s.idleTimer.Reset(time.Until(fireAt))
+		}
+		return
 	}
 	s.idleSince = time.Now()
+	s.idleFireAt = s.idleSince.Add(ttl)
+	s.idleTTL = ttl
 	s.idleTimer = time.AfterFunc(ttl, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		s.idleTimer = nil
 		if len(s.subs) == 0 && s.inflight == 0 && len(s.pending) == 0 && len(s.loaders) == 0 {
-			log.Printf("session %s idle past %s; evicting", s.id, *idleTTL)
+			log.Printf("session %s idle past %s; evicting", s.id, s.idleTTL)
 			h.dropSessionLocked(s, true)
 		}
 	})
@@ -1855,6 +2131,96 @@ func (s *Session) cancelIdleLocked() {
 	if s.idleTimer != nil {
 		s.idleTimer.Stop()
 		s.idleTimer = nil
+	}
+}
+
+// ------------------------------------------------ prompt-stall watchdog ---
+
+// armStallLocked starts the session's stall watchdog when a prompt goes
+// in flight. One timer per session: overlapping prompts share it — the
+// quiet window it measures is session-wide, not per prompt.
+func (s *Session) armStallLocked(h *Hub) {
+	if *promptStall <= 0 || s.stallTimer != nil {
+		return
+	}
+	s.stallTimer = time.AfterFunc(*promptStall, func() { h.stallCheck(s) })
+}
+
+func (s *Session) stopStallTimerLocked() {
+	if s.stallTimer != nil {
+		s.stallTimer.Stop()
+		s.stallTimer = nil
+	}
+}
+
+// stallCheck is the watchdog's first fire. Activity inside the window
+// means devin is still talking — re-arm for the remainder of a full quiet
+// period. A genuine stall nudges devin with session/cancel and gives it
+// stallCancelGrace to answer before the failure is synthesized.
+func (h *Hub) stallCheck(s *Session) {
+	h.mu.Lock()
+	s.stallTimer = nil
+	if s.running == 0 {
+		h.mu.Unlock()
+		return
+	}
+	if elapsed := time.Since(s.lastDevinActivity); elapsed < *promptStall {
+		wait := *promptStall - elapsed
+		s.stallTimer = time.AfterFunc(wait, func() { h.stallCheck(s) })
+		h.mu.Unlock()
+		return
+	}
+	p := h.procs[s.procKey]
+	sid := s.id
+	s.stallTimer = time.AfterFunc(stallCancelGrace, func() { h.stallAbort(s) })
+	h.mu.Unlock()
+
+	log.Printf("session %s: no devin activity for %s with a prompt in flight; sending session/cancel", sid, *promptStall)
+	if p == nil {
+		return
+	}
+	wire, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "session/cancel",
+		"params": map[string]any{"sessionId": sid},
+	})
+	if err := p.writeLine(wire); err != nil {
+		log.Printf("session %s: stall cancel write: %v", sid, err)
+	}
+}
+
+// stallAbort ends the grace window: any prompt of this session still
+// unanswered gets a synthesized gateway error routed through the normal
+// response path (running counts down, turn_running(false) broadcasts, the
+// result journals). devin's real response arriving later matches no
+// pending id and is dropped with a log — the client is never answered
+// twice.
+func (h *Hub) stallAbort(s *Session) {
+	h.mu.Lock()
+	s.stallTimer = nil
+	var victims []struct {
+		id int64
+		p  *devinProc
+	}
+	for id, cr := range h.pendingClient {
+		if cr.session == s && cr.promptCounted {
+			victims = append(victims, struct {
+				id int64
+				p  *devinProc
+			}{id, cr.proc})
+		}
+	}
+	h.mu.Unlock()
+	for _, v := range victims {
+		log.Printf("session %s: prompt id %d still unanswered %s after cancel; synthesizing error",
+			s.id, v.id, stallCancelGrace)
+		wire, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": v.id,
+			"error": map[string]any{
+				"code":    -32000,
+				"message": "Devin 长时间无响应，已结束本轮",
+			},
+		})
+		h.onDevinLine(v.p, wire)
 	}
 }
 
@@ -1923,16 +2289,25 @@ func (h *Hub) deliverLocked(c *Client, wire []byte) {
 	if c == nil || c.dead {
 		return
 	}
-	select {
-	case c.send <- wire:
-	default:
-		log.Printf("client %s send queue full; kicking", c.id)
-		// Mark dead under the lock so no other locked path can send after
-		// the channel is closed, then let the conn die asynchronously.
-		c.dead = true
-		close(c.send)
-		go c.kick(1013, "send queue overflow; re-attach to replay")
+	kick := ""
+	if queued := c.sendBytes.Load() + int64(len(wire)); queued > clientSendByteCap {
+		kick = fmt.Sprintf("queued bytes %dM exceed the %dM cap",
+			queued>>20, clientSendByteCap>>20)
+	} else {
+		select {
+		case c.send <- wire:
+			c.sendBytes.Add(int64(len(wire)))
+			return
+		default:
+			kick = fmt.Sprintf("send queue full (%d entries)", len(c.send))
+		}
 	}
+	log.Printf("client %s %s; kicking (re-attach replays the journal)", c.idStr(), kick)
+	// Mark dead under the lock so no other locked path can send after
+	// the channel is closed, then let the conn die asynchronously.
+	c.dead = true
+	close(c.send)
+	go c.kick(1013, "send queue overflow; re-attach to replay")
 }
 
 // removeClient detaches a dead connection: subscriptions come off their
@@ -1972,8 +2347,8 @@ func (h *Hub) removeClient(c *Client, reapTTL time.Duration) {
 func (h *Hub) addClient(c *Client) {
 	h.mu.Lock()
 	h.clientSeq++
-	if c.id == "" {
-		c.id = "c-" + strconv.FormatInt(h.clientSeq, 10)
+	if c.id.Load() == nil {
+		c.id.Store("c-" + strconv.FormatInt(h.clientSeq, 10))
 	}
 	h.clients[c] = true
 	h.mu.Unlock()
@@ -2160,6 +2535,11 @@ func userShellPrompt(head rpcHead) bool {
 // state from this signal instead of inferring it from update frames — a
 // post-end straggler can no longer masquerade as a live turn.
 //
+// running=true frames carry startedAt (Unix ms, optional on the wire): the
+// moment s.running last went 0 -> 1. It does not move when more prompts
+// accrue mid-turn, so a reconnecting client times the turn from its real
+// start rather than from the attach (C1 / T6.2). Old clients ignore it.
+//
 // Live-only, NOT journaled: attach/load already reports the same state
 // atomically in its result, and a journaled copy would consume a _seq that
 // old clients never ack — every turn edge would read as a withheld-frame gap
@@ -2167,10 +2547,14 @@ func userShellPrompt(head rpcHead) bool {
 // inside a session/load replay window.
 // Caller holds h.mu.
 func (h *Hub) broadcastTurnStateLocked(s *Session) {
-	wire := markerFrame("_devingo/turn_running", map[string]any{
+	params := map[string]any{
 		"sessionId": s.id,
 		"running":   s.running > 0,
-	})
+	}
+	if s.running > 0 {
+		params["startedAt"] = s.turnStartedAt
+	}
+	wire := markerFrame("_devingo/turn_running", params)
 	for c := range s.subs {
 		h.deliverLocked(c, wire)
 	}
@@ -2212,11 +2596,17 @@ func rewriteID(frame []byte, newID json.RawMessage) []byte {
 		return frame
 	}
 	m["id"] = newID
-	b, err := json.Marshal(m)
-	if err != nil {
+	// json.Marshal HTML-escapes <>& inside strings — harmless for a
+	// parser but it rewrites prompt text byte-wise, and every journaled
+	// copy diverges from what the client actually sent. The encoder
+	// variant keeps the bytes literal.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
 		return frame
 	}
-	return b
+	return bytes.TrimRight(buf.Bytes(), "\n")
 }
 
 func rawInt(n int64) json.RawMessage {

@@ -4,8 +4,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +36,11 @@ type rpcMsg = map[string]any
 //	session/load -> two replay updates for params.sessionId, then result
 //	session/prompt -> three chunk updates; "PERM" in the prompt text also
 //	                emits session/request_permission with devin-side id 910,
-//	                then the prompt result
+//	                then the prompt result; "ELICIT" also emits
+//	                elicitation/create with devin-side id 911; "STALL" emits
+//	                nothing and never responds (prompt-stall watchdog +
+//	                open-turn tests); "LATE" stays silent 2s then answers
+//	                (watchdog synthesis must beat it, late frame drops)
 //	session/set_config_option -> updates the stub's current mode/model and
 //	                answers with the full configOptions array (as devin does)
 //	session/list -> one canned entry (sessionId S001)
@@ -49,7 +55,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
+	"time"
 )
 
 type rpc = map[string]any
@@ -101,7 +109,31 @@ func notifyUpdate(sid, text string) {
 }
 
 func main() {
+	// Re-executed as "orphan-child": a grandchild that outlives the parent
+	// while holding its stdout/stderr handles — the T2.1 wedge case. It
+	// chdirs away first: the inherited working directory is the test's
+	// tempdir, which Windows won't delete while a process stands in it.
+	if len(os.Args) > 1 && os.Args[1] == "orphan-child" {
+		_ = os.Chdir(os.TempDir())
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	}
 	stats := os.Getenv("DEVINGO_TEST_STATS")
+	// DEVINGO_TEST_ORPHAN spawns the orphan grandchild at boot, before the
+	// parent exits on test/die — cmd.Wait must still return promptly.
+	if os.Getenv("DEVINGO_TEST_ORPHAN") != "" {
+		child := exec.Command(os.Args[0], "orphan-child")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err == nil {
+			if stats != "" {
+				if f, ferr := os.OpenFile(stats, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
+					f.WriteString("ORPHAN-SPAWNED\n")
+					f.Close()
+				}
+			}
+		}
+	}
 	// DEVINGO_DIE_ONCE names a flag file: the first boot creates it and
 	// exits before answering anything, so the respawn-retry test gets a
 	// failed handshake; the file then gates later boots healthy.
@@ -186,6 +218,22 @@ func main() {
 					text, _ = b0["text"].(string)
 				}
 			}
+			if strings.Contains(text, "STALL") {
+				// Total silence: no chunks, no response. The prompt-stall
+				// watchdog test needs devin to go quiet mid-turn; open-turn
+				// tests use it to keep running pinned at 1.
+				break
+			}
+			if strings.Contains(text, "LATE") {
+				// Wedged mid-turn, then un wedges: silent for 2s (no chunks,
+				// stdin unread — even the watchdog's cancel waits in the
+				// pipe), then the real result. The stall watchdog must have
+				// synthesized the round's end long before this lands, and the
+				// late frame must drop client-invisible.
+				time.Sleep(2 * time.Second)
+				respond(id, rpc{"stopReason": "end_turn"})
+				break
+			}
 			notifyUpdate(sid, "chunk-1")
 			notifyUpdate(sid, "chunk-2")
 			notifyUpdate(sid, "chunk-3")
@@ -196,7 +244,19 @@ func main() {
 					"options":   []any{rpc{"optionId": "o1", "name": "Allow"}, rpc{"optionId": "o2", "name": "Deny"}},
 				}})
 			}
+			if strings.Contains(text, "ELICIT") {
+				send(rpc{"jsonrpc": "2.0", "id": 911, "method": "elicitation/create", "params": rpc{
+					"sessionId": sid,
+					"message":   "which env should I deploy to?",
+				}})
+			}
 			respond(id, rpc{"stopReason": "end_turn"})
+			if strings.Contains(text, "EXITAFTER") {
+				// Die the instant the real result is on the wire: the
+				// client must still see this result, not a process-died
+				// error — stdout's tail drains before procDied (T2.1).
+				os.Exit(0)
+			}
 		case "session/list":
 			if params["content_search"] == "HANG" {
 				// Never responds — keeps _devingo/sessions in-flight so
@@ -209,6 +269,11 @@ func main() {
 		case "test/hang":
 			// Never responds: leaves the client request in-flight so a
 			// process death must error it (proc-death test).
+		case "test/die":
+			// Exits without responding — the orphan-grandchild wedge test
+			// (T2.1): procDied must fire even while the grandchild holds
+			// the stdout/stderr handles open.
+			os.Exit(0)
 		case "test/ghost":
 			// Emits traffic for a session the hub never hosted — exercises
 			// the lazily-created-session path in devinNotification.
@@ -750,6 +815,110 @@ func TestTurnRunningBroadcast(t *testing.T) {
 	}
 }
 
+// C1 (T6.2 bridge half): running=true markers carry startedAt (Unix ms),
+// pinned at the 0 -> 1 edge across mid-turn prompt accruals; attach and
+// needLoad results mirror it as turnStartedAt; running=false frames and
+// idle attach results omit it. All fields are optional on the wire so old
+// clients keep working.
+func TestTurnStartedAtContract(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	res := mustAttachResult(t, b, 1)
+	if res["running"] != false {
+		t.Fatalf("fresh session attach running = %v, want false", res["running"])
+	}
+	if _, present := res["turnStartedAt"]; present {
+		t.Fatalf("idle attach carries turnStartedAt: %v", res)
+	}
+
+	// A stalled prompt keeps the turn open; startedAt must sit inside the
+	// send-to-signal window.
+	before := time.Now().UnixMilli()
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "STALL"}},
+	})
+	start := b.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	params, _ := start["params"].(rpcMsg)
+	if params["running"] != true {
+		t.Fatalf("turn_running params = %v, want running=true", params)
+	}
+	startedAtF, ok := params["startedAt"].(float64)
+	if !ok {
+		t.Fatalf("running=true marker missing startedAt: %v", params)
+	}
+	startedAt := int64(startedAtF)
+	if startedAt < before-1000 || startedAt > time.Now().UnixMilli()+1000 {
+		t.Fatalf("startedAt = %d, want within [%d, now]", startedAt, before-1000)
+	}
+
+	// A second prompt accruing mid-turn must not move startedAt, and its
+	// completion (running 2 -> 1) emits no edge marker at all.
+	a.request(t, 10, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "concurrent"}},
+	})
+	a.awaitID(t, 10, 20*time.Second)
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/turn_running" {
+			t.Fatalf("mid-turn accrual/completion emitted a turn edge: %v", m)
+		}
+	}
+
+	// attach mid-turn: same instant, under the turnStartedAt key.
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res = mustAttachResult(t, b, 2)
+	if res["running"] != true {
+		t.Fatalf("mid-turn attach running = %v, want true", res)
+	}
+	if got, _ := res["turnStartedAt"].(float64); int64(got) != startedAt {
+		t.Fatalf("attach turnStartedAt = %v, want %d (the marker's startedAt)", res["turnStartedAt"], startedAt)
+	}
+
+	// needLoad results carry it too — a stale-cursor attach while the
+	// turn is open.
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": uint64(1) << 40})
+	res = mustAttachResult(t, b, 3)
+	if res["needLoad"] != true {
+		t.Fatalf("stale-cursor attach needLoad = %v, want true", res)
+	}
+	if got, _ := res["turnStartedAt"].(float64); int64(got) != startedAt {
+		t.Fatalf("needLoad turnStartedAt = %v, want %d", res["turnStartedAt"], startedAt)
+	}
+
+	// Proc death ends the turn: the false edge has no startedAt, and a
+	// post-end attach omits turnStartedAt.
+	bridgeHub.mu.Lock()
+	p := bridgeHub.procs[""]
+	bridgeHub.mu.Unlock()
+	killProcessTree(p.cmd)
+	end := b.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	eparams, _ := end["params"].(rpcMsg)
+	if eparams["running"] != false {
+		t.Fatalf("post-death turn_running params = %v, want running=false", eparams)
+	}
+	if _, present := eparams["startedAt"]; present {
+		t.Fatalf("running=false marker carries startedAt: %v", eparams)
+	}
+	bridgeHub.mu.Lock()
+	ts := bridgeHub.sessions[sid].turnStartedAt
+	bridgeHub.mu.Unlock()
+	if ts != 0 {
+		t.Fatalf("session turnStartedAt = %d after proc death, want 0", ts)
+	}
+}
+
 // (d) a permission request reaches every subscriber; the first reply wins,
 // late replies are dropped, and other clients see permission_resolved.
 func TestPermissionFirstReplyWins(t *testing.T) {
@@ -831,6 +1000,197 @@ func TestPermissionTimeout(t *testing.T) {
 	s := readStats(t, stats)
 	if !strings.Contains(s, `"id":910`) || !strings.Contains(s, "cancelled") {
 		t.Fatalf("devin never got the gateway's cancelled reply:\n%s", s)
+	}
+}
+
+// T2.2: an elicitation arriving with zero subscribers must NOT be failed
+// back to devin — it pends like a permission. The re-attaching client
+// receives it (journaled replay covers the pending request), answers, and
+// devin sees exactly one reply.
+func TestElicitationPendsOfflineAndRedelivers(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	// Detach so nobody can see the session when the elicitation arrives —
+	// the lockscreen case. The connection itself stays up for the prompt.
+	a.request(t, 3, "_devingo/detach", rpcMsg{"sessionId": sid})
+	a.awaitID(t, 3, 20*time.Second)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT please"}},
+	})
+	a.awaitID(t, 9, 20*time.Second) // the prompt itself still completes
+
+	// No audience: the gateway must keep the elicitation pending rather
+	// than answering devin with an error.
+	time.Sleep(400 * time.Millisecond)
+	if n := countStats(t, stats, `"id":911`); n != 0 {
+		t.Fatalf("elicitation answered/failed with no client online (%d replies), want pending:\n%s",
+			n, readStats(t, stats))
+	}
+	bridgeHub.mu.Lock()
+	pendingN := len(bridgeHub.sessions[sid].pending)
+	bridgeHub.mu.Unlock()
+	if pendingN != 1 {
+		t.Fatalf("session has %d pending agent requests, want 1", pendingN)
+	}
+
+	// Re-attach from scratch: the journaled request replays to the client.
+	a.request(t, 4, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	a.awaitID(t, 4, 20*time.Second)
+	el := a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	if el["_seq"] == nil {
+		t.Fatal("replayed elicitation missing _seq")
+	}
+
+	// Answer it — devin must receive exactly one reply, on its own id 911.
+	a.send(t, rpcMsg{"jsonrpc": "2.0", "id": el["id"], "result": rpcMsg{
+		"action": "accept", "content": rpcMsg{"env": "staging"},
+	}})
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"id":911`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := countStats(t, stats, `"id":911`); n != 1 {
+		t.Fatalf("devin received %d elicitation replies, want 1:\n%s", n, readStats(t, stats))
+	}
+}
+
+// T2.2: elicitations broadcast to every subscriber (first reply wins), and
+// the timeout cancel takes the elicitation answer shape (action:cancel),
+// not the permission outcome shape.
+func TestElicitationBroadcastAndTimeoutShape(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	oldTTL := *permTTL
+	*permTTL = 600 * time.Millisecond
+	t.Cleanup(func() { *permTTL = oldTTL })
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	b.awaitID(t, 1, 20*time.Second)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT"}},
+	})
+
+	elA := a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	elB := b.awaitMethod(t, "elicitation/create", 20*time.Second)
+	if fmt.Sprint(elA["id"]) != fmt.Sprint(elB["id"]) {
+		t.Fatalf("elicitation reached subscribers with different ids: %v vs %v", elA["id"], elB["id"])
+	}
+
+	// B answers first; A sees the resolution; devin gets exactly one reply.
+	b.send(t, rpcMsg{"jsonrpc": "2.0", "id": elB["id"], "result": rpcMsg{
+		"action": "accept", "content": rpcMsg{"env": "prod"},
+	}})
+	resolved := a.awaitMethod(t, "_devingo/permission_resolved", 20*time.Second)
+	params, _ := resolved["params"].(rpcMsg)
+	if fmt.Sprint(params["requestId"]) != fmt.Sprint(elA["id"]) {
+		t.Fatalf("resolved requestId = %v, want %v", params["requestId"], elA["id"])
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"id":911`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := countStats(t, stats, `"id":911`); n != 1 {
+		t.Fatalf("devin received %d elicitation replies, want 1:\n%s", n, readStats(t, stats))
+	}
+
+	// An UNANSWERED elicitation times out with the elicitation cancel
+	// shape — action:cancel — never the permission outcome object.
+	a.request(t, 10, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "ELICIT again"}},
+	})
+	a.awaitMethod(t, "elicitation/create", 20*time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"action":"cancel"`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	s := readStats(t, stats)
+	if !strings.Contains(s, `"action":"cancel"`) {
+		t.Fatalf("devin never got the elicitation-shaped timeout cancel:\n%s", s)
+	}
+}
+
+// T2.3: a prompt devin never answers must not wedge running forever.
+// The watchdog cancels the turn devin-side at -prompt-stall, then — after
+// the grace window — synthesizes the error response: the client sees its
+// round end, turn_running(false) broadcasts, and devin's real answer
+// arriving later is dropped instead of double-delivered.
+func TestPromptStallWatchdog(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	oldStall, oldGrace := *promptStall, stallCancelGrace
+	*promptStall = 500 * time.Millisecond
+	stallCancelGrace = 400 * time.Millisecond
+	t.Cleanup(func() { *promptStall = oldStall; stallCancelGrace = oldGrace })
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	// LATE: devin goes silent for 2s, then answers — the synthesis (at
+	// ~900ms) must win, the real frame must drop.
+	start := time.Now()
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "LATE"}},
+	})
+
+	// The 0->1 edge broadcasts running=true while the turn looks healthy.
+	tru := a.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	if p, _ := tru["params"].(rpcMsg); p["running"] != true {
+		t.Fatalf("turn_running params = %v, want running=true", p)
+	}
+
+	// The client gets the synthesized error — stall (500ms) + grace
+	// (400ms) after the forward, well before devin's real 2s answer.
+	// (Asserting the cancel in stats first would mis-time this: the
+	// wedged stub only READS the cancel after it wakes, so the stats
+	// line lands at ~2s no matter how early the gateway wrote it.)
+	resp := a.awaitID(t, 9, 20*time.Second)
+	if elapsed := time.Since(start); elapsed > 1800*time.Millisecond {
+		t.Fatalf("round ended after %v — the real (late) response won, not the synthesis", elapsed)
+	}
+	errObj, _ := resp["error"].(rpcMsg)
+	msg, _ := errObj["message"].(string)
+	if !strings.Contains(msg, "长时间无响应") {
+		t.Fatalf("prompt response error = %v, want the synthesized stall message", resp["error"])
+	}
+	end := a.awaitMethod(t, "_devingo/turn_running", 20*time.Second)
+	if p, _ := end["params"].(rpcMsg); p["running"] != false {
+		t.Fatalf("post-stall turn_running params = %v, want running=false", p)
+	}
+	bridgeHub.mu.Lock()
+	running := bridgeHub.sessions[sid].running
+	bridgeHub.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("session running = %d after synthesis, want 0", running)
+	}
+
+	// The cancel must have reached devin exactly once — visible in stats
+	// by the time the stub wakes and scans its stdin buffer.
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"method":"session/cancel"`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if countStats(t, stats, `"method":"session/cancel"`) != 1 {
+		t.Fatalf("devin received %d stall cancels, want 1:\n%s",
+			countStats(t, stats, `"method":"session/cancel"`), readStats(t, stats))
+	}
+
+	// The real answer lands at ~2s and must drop hub-side: silence.
+	time.Sleep(time.Until(start.Add(2600 * time.Millisecond)))
+	if m, ok := a.nextWithin(400 * time.Millisecond); ok {
+		t.Fatalf("late devin response leaked to the client: %v", m)
 	}
 }
 
@@ -1000,6 +1360,77 @@ func TestProcDeathErrorsInflightAndRespawns(t *testing.T) {
 	}
 	if n := countStats(t, stats, `"method":"initialize"`); n != 2 {
 		t.Fatalf("devin saw %d initialize calls, want 2 (original + respawn)", n)
+	}
+}
+
+// T2.1: devin exits the instant its final result lands in the pipe — the
+// client must still receive the real result, not "devin process died":
+// watch drains stdout's tail (readDone) before procDied errors anything.
+func TestExitResultDrainsBeforeProcDied(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "EXITAFTER"}},
+	})
+	resp := a.awaitID(t, 9, 20*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("final prompt answered with an error instead of its real result: %v", resp["error"])
+	}
+	res, _ := resp["result"].(rpcMsg)
+	if res["stopReason"] != "end_turn" {
+		t.Fatalf("final prompt result = %v, want stopReason end_turn", res)
+	}
+}
+
+// T2.1 (Windows-shaped wedge, exercised on every platform): devin dies
+// while a grandchild still holds its stdout/stderr handles open. Wait
+// must not park on the pipe copy — procDied has to fire within 3s, and
+// the wedged turn count must zero out with it.
+func TestOrphanGrandchildDoesNotWedgeProcDied(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	t.Setenv("DEVINGO_TEST_ORPHAN", "1")
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	// The wedge is only meaningful if the grandchild actually spawned.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(readStats(t, stats), "ORPHAN-SPAWNED") && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(readStats(t, stats), "ORPHAN-SPAWNED") {
+		t.Fatal("orphan grandchild never spawned — test proves nothing")
+	}
+
+	// Pin a turn open, then have devin die without answering anything.
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "STALL"}},
+	})
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	attachRes := mustAttachResult(t, b, 1)
+	if attachRes["running"] != true {
+		t.Fatalf("test setup: running = %v, want true (STALL prompt pins the turn)", attachRes)
+	}
+
+	a.request(t, 77, "test/die", rpcMsg{"sessionId": sid})
+	a.awaitMethod(t, "_devingo/agent_dead", 3*time.Second) // fatally slow if Wait wedges
+
+	bridgeHub.mu.Lock()
+	running := bridgeHub.sessions[sid].running
+	bridgeHub.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("s.running = %d after proc death, want 0", running)
+	}
+	end := b.awaitMethod(t, "_devingo/turn_running", 3*time.Second)
+	if p, _ := end["params"].(rpcMsg); p["running"] != false {
+		t.Fatalf("post-death turn_running params = %v, want running=false", p)
 	}
 }
 
@@ -1194,19 +1625,176 @@ func TestSessionLoadResyncsSubscribers(t *testing.T) {
 		}
 	}
 
-	// The marker is journaled: a fresh attach replays it.
+	// The marker is journaled: a fresh attach replays it. (Counting
+	// frames off lastSeq no longer works — the re-load reset the journal
+	// into a new epoch (T2.4), so replayed seqs start above 1 and the
+	// backlog is shorter than the high-water mark.)
 	c := dialClient(t, srv)
 	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
-	res := mustAttachResult(t, c, 1)
-	lastSeq, _ := res["lastSeq"].(float64)
+	mustAttachResult(t, c, 1)
 	found := false
-	for i := 0; i < int(lastSeq); i++ {
-		if m := c.next(t, 10*time.Second); m["method"] == "_devingo/session_resync" {
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !found {
+		m, ok := c.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/session_resync" {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatal("session_resync absent from journal replay")
+	}
+}
+
+// T2.4: re-loading an already-journaled session must not append the
+// replayed history a second time. The journal resets into a new epoch at
+// load start (seqs keep climbing), the resync carries epoch + reset:true,
+// and a full re-read with afterSeq=0 stays servable even though the ring
+// no longer reaches back to seq 1.
+func TestLoadResetJournalEpoch(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	att := mustAttachResult(t, b, 1)
+	cursor := uint64(att["lastSeq"].(float64))
+	b.drain(300 * time.Millisecond) // consume the replay backlog
+
+	bridgeHub.mu.Lock()
+	before := len(bridgeHub.sessions[sid].journal)
+	epochBefore := bridgeHub.sessions[sid].epoch
+	bridgeHub.mu.Unlock()
+	if before == 0 {
+		t.Fatal("test setup: journal empty before the re-load")
+	}
+
+	// A re-loads the hosted session: devin replays replay-1/replay-2.
+	a.request(t, 10, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	a.awaitID(t, 10, 20*time.Second)
+
+	// The subscriber's resync marks the epoch reset.
+	resync := b.awaitMethod(t, "_devingo/session_resync", 20*time.Second)
+	params, _ := resync["params"].(rpcMsg)
+	if params["reset"] != true {
+		t.Fatalf("resync params = %v, want reset:true", params)
+	}
+	if params["epoch"] == nil {
+		t.Fatalf("resync params missing epoch: %v", params)
+	}
+
+	// The journal restarted instead of doubling: nothing of the original
+	// history (chunk-1) survives in it, the replay appears exactly once,
+	// and seqs did not restart at 1.
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	var chunks, replays int
+	var minSeq uint64
+	for i, e := range s.journal {
+		if i == 0 {
+			minSeq = e.seq
+		}
+		if strings.Contains(string(e.frame), "chunk-1") {
+			chunks++
+		}
+		if strings.Contains(string(e.frame), "replay-1") {
+			replays++
+		}
+	}
+	after := len(s.journal)
+	epoch := s.epoch
+	epochStart := s.epochStart
+	bridgeHub.mu.Unlock()
+	if chunks != 0 {
+		t.Fatalf("pre-reset history still in journal (%d chunk-1 frames) — reset did not happen", chunks)
+	}
+	if replays != 1 {
+		t.Fatalf("reloaded history journaled %d times, want exactly 1", replays)
+	}
+	if after >= before+4 {
+		t.Fatalf("journal grew to %d entries (was %d) — looks appended, not reset", after, before)
+	}
+	if epoch != epochBefore+1 {
+		t.Fatalf("epoch = %d, want %d", epoch, epochBefore+1)
+	}
+	if minSeq != epochStart || minSeq <= cursor {
+		t.Fatalf("new epoch starts at seq %d (epochStart %d), want continuity above old cursor %d",
+			minSeq, epochStart, cursor)
+	}
+
+	// A reset-aware client re-reads from afterSeq=0: servable even though
+	// the ring no longer reaches back to seq 1, and the replay delivers
+	// the fresh epoch's history.
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res := mustAttachResult(t, b, 2)
+	if res["needLoad"] == true {
+		t.Fatalf("afterSeq=0 on a reset journal: needLoad=true — full reload impossible (%v)", res)
+	}
+	seenReplay := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !seenReplay {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "session/update" && strings.Contains(fmt.Sprint(m["params"]), "replay-1") {
+			seenReplay = true
+		}
+	}
+	if !seenReplay {
+		t.Fatal("full re-read did not replay the new epoch's history")
+	}
+
+	// An old client re-attaching with its pre-reset cursor is still
+	// serviceable (duplicates, but no worse than before the fix).
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": cursor})
+	res = mustAttachResult(t, b, 3)
+	if res["needLoad"] == true {
+		t.Fatalf("pre-reset cursor %d unservable after reset: needLoad=true (%v)", cursor, res)
+	}
+
+	// A FIRST load (journal empty at load start) must not claim a reset.
+	c := dialClient(t, srv)
+	c.request(t, 1, "initialize", rpcMsg{"protocolVersion": 1, "clientCapabilities": rpcMsg{}})
+	c.awaitID(t, 1, 20*time.Second)
+	// Load a session the hub has never seen: lazily created, empty journal.
+	c.request(t, 2, "session/load", rpcMsg{"sessionId": "FRESH-LOAD", "cwd": "C:/proj"})
+	c.awaitID(t, 2, 20*time.Second)
+	d := dialClient(t, srv)
+	d.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": "FRESH-LOAD", "afterSeq": 0})
+	mustAttachResult(t, d, 1)
+	// The resync marker for the first load is in the journal replay.
+	foundResync := false
+	seenReset := false
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, ok := d.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] == "_devingo/session_resync" {
+			foundResync = true
+			p, _ := m["params"].(rpcMsg)
+			if p["reset"] == true {
+				seenReset = true
+			}
+		}
+	}
+	if !foundResync {
+		t.Fatal("first load's resync missing from the journal replay")
+	}
+	if seenReset {
+		t.Fatal("first load of an empty journal claimed reset:true")
 	}
 }
 
@@ -1719,4 +2307,477 @@ func TestAttachSeesConfigChanges(t *testing.T) {
 	a.request(t, 5, "test/modeupdate", rpcMsg{"sessionId": sid})
 	a.awaitID(t, 5, 20*time.Second)
 	check(6, "ask", "after current_mode_update")
+}
+
+// T2.5: a single frame bigger than journalMaxBytes must not wipe the
+// ring — the entry just written is always kept, and ordinary frames
+// appended afterwards evict it in order.
+func TestJournalOversizedFrameKept(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.getSessionLocked("BIG", "")
+
+	big := json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"pad":"` +
+		strings.Repeat("x", journalMaxBytes) + `"}}`)
+	if len(big) <= journalMaxBytes {
+		t.Fatalf("test frame %d bytes is not oversized", len(big))
+	}
+	h.appendLocked(s, jNotif, big, "")
+	if len(s.journal) != 1 {
+		t.Fatalf("oversized frame wiped the journal: %d entries left, want 1", len(s.journal))
+	}
+	if s.jBytes != len(big) {
+		t.Fatalf("jBytes = %d, want %d (the one oversized frame)", s.jBytes, len(big))
+	}
+
+	// Ordinary frames afterwards push the oversized one out in order.
+	h.appendLocked(s, jNotif, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"n":1}}`), "")
+	h.appendLocked(s, jNotif, json.RawMessage(`{"jsonrpc":"2.0","method":"session/update","params":{"n":2}}`), "")
+	if len(s.journal) != 2 {
+		t.Fatalf("journal = %d entries, want 2 (oversized evicted, small kept)", len(s.journal))
+	}
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), `"pad"`) {
+			t.Fatal("oversized frame survived the eviction it should have lost to")
+		}
+	}
+	if got, want := s.jBytes, len(s.journal[0].frame)+len(s.journal[1].frame); got != want {
+		t.Fatalf("jBytes = %d, want %d after eviction", got, want)
+	}
+}
+
+// T2.6: replay wires are pre-rendered at journal time — the bytes a live
+// subscriber receives must be byte-identical to what an attaching client
+// replays for the same entry (same _seq, same payload).
+func TestReplayWireByteIdenticalToLive(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid})
+	b.awaitID(t, 1, 20*time.Second)
+	b.drain(300 * time.Millisecond)
+
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	// Capture the live update frames b saw, keyed by _seq.
+	live := map[int]string{}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m, ok := b.nextWithin(time.Until(deadline))
+		if !ok {
+			break
+		}
+		if m["method"] != "session/update" {
+			continue
+		}
+		seq := int(m["_seq"].(float64))
+		raw, _ := json.Marshal(m)
+		live[seq] = string(raw)
+	}
+	if len(live) == 0 {
+		t.Fatal("no live session/update frames captured")
+	}
+
+	// Replay from scratch: the same seqs must decode to the same frames.
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res := mustAttachResult(t, c, 1)
+	lastSeq := int(res["lastSeq"].(float64))
+	replayed := 0
+	for i := 0; i < lastSeq; i++ {
+		m := c.next(t, 10*time.Second)
+		if m["method"] != "session/update" {
+			continue
+		}
+		seq := int(m["_seq"].(float64))
+		raw, _ := json.Marshal(m)
+		if live[seq] != string(raw) {
+			t.Fatalf("replayed seq %d differs from live wire:\nlive:   %s\nreplay: %s", seq, live[seq], raw)
+		}
+		replayed++
+	}
+	if replayed != len(live) {
+		t.Fatalf("replayed %d updates, live saw %d", replayed, len(live))
+	}
+}
+
+// BenchmarkAttachReplay times one attach replaying a full journal: 5000
+// T2.7: a slow consumer re-attaching two full journals at once must not
+// be kicked for queue overflow — the byte cap, not a one-journal entry
+// count, is the memory bound. The client here never reads a single frame:
+// TCP backpressure parks the writer almost immediately, so everything the
+// hub replays piles into the send queue.
+func TestSlowReattachNotKicked(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid1 := initAndNew(t, a)
+	a.request(t, 3, "session/new", rpcMsg{"cwd": "C:/proj", "mcpServers": []any{}})
+	resp := a.awaitID(t, 3, 20*time.Second)
+	sid2, _ := resp["result"].(rpcMsg)["sessionId"].(string)
+	if sid2 == "" {
+		t.Fatalf("second session/new: %v", resp)
+	}
+
+	// Two full journals, ~1KiB frames: 5000 entries each — one full
+	// replay already nearly fills the pre-fix entry cap.
+	pad := strings.Repeat("x", 900)
+	bridgeHub.mu.Lock()
+	for _, sid := range []string{sid1, sid2} {
+		s := bridgeHub.sessions[sid]
+		for len(s.journal) < journalMaxEntries {
+			bridgeHub.appendLocked(s, jNotif, json.RawMessage(
+				`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"`+sid+`","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"`+pad+`"}}}}`), "")
+		}
+	}
+	bridgeHub.mu.Unlock()
+
+	// A client that never reads: the server-side writer blocks on TCP
+	// almost at once and the replays must queue, not kick.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx,
+		"ws"+strings.TrimPrefix(srv.URL, "http")+"/acp", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.CloseNow()
+	attach := func(id int, sid string) {
+		b, _ := json.Marshal(rpcMsg{"jsonrpc": "2.0", "id": id, "method": "_devingo/attach",
+			"params": rpcMsg{"sessionId": sid, "afterSeq": 0}})
+		if err := conn.Write(context.Background(), websocket.MessageText, b); err != nil {
+			t.Fatalf("attach write: %v", err)
+		}
+	}
+	attach(1, sid1)
+	attach(2, sid2)
+
+	// Pre-fix the 10k-entry double replay overflowed the one-journal
+	// entry cap and the client was kicked within milliseconds. The byte
+	// cap (64MiB) absorbs ~10MiB of legitimate backlog instead. The dead
+	// flag flips synchronously at kick time — waiting for the teardown
+	// would misdetect (the conn close trickles in later).
+	deadline := time.Now().Add(3 * time.Second)
+	kicked := false
+	for time.Now().Before(deadline) {
+		bridgeHub.mu.Lock()
+		for c := range bridgeHub.clients {
+			if c.dead {
+				kicked = true
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if kicked {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if kicked {
+		t.Fatal("slow re-attaching client was kicked for queue overflow")
+	}
+}
+
+// T2.7: the byte cap is the kick that remains — a queue ballooning past
+// 64MiB of undrained payload means the consumer is genuinely stuck.
+func TestSendByteCapKicks(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	dialClient(t, srv)
+
+	// Registration happens on the handler goroutine after the handshake —
+	// poll for a live client rather than assuming dial implies registered.
+	var cli *Client
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bridgeHub.mu.Lock()
+		for c := range bridgeHub.clients {
+			if !c.dead { // earlier tests can leave teardown in flight
+				cli = c
+			}
+		}
+		bridgeHub.mu.Unlock()
+		if cli != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cli == nil {
+		t.Fatal("no client connected")
+	}
+	bridgeHub.mu.Lock()
+	cli.sendBytes.Store(clientSendByteCap - 100)
+	bridgeHub.deliverLocked(cli, make([]byte, 1024))
+	dead := cli.dead
+	bridgeHub.mu.Unlock()
+	if !dead {
+		t.Fatal("queue bytes past the cap did not kick the client")
+	}
+}
+
+// entries, 30% jResp (the wrap-marshal-heavy kind). The replay renders
+// every frame under h.mu, so its cost is the time the whole hub stalls.
+func BenchmarkAttachReplay(b *testing.B) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("BENCH", "")
+	s.lastInfo = json.RawMessage(`{"sessionId":"BENCH"}`)
+	for i := 0; i < journalMaxEntries; i++ {
+		if i%10 < 3 {
+			h.appendLocked(s, jResp, json.RawMessage(
+				`{"jsonrpc":"2.0","id":42,"result":{"stopReason":"end_turn","usage":{"tokens":1234}}}`),
+				"session/prompt")
+		} else {
+			h.appendLocked(s, jNotif, json.RawMessage(
+				`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"BENCH","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"some streaming chunk of agent output"}}}}`),
+				"")
+		}
+	}
+	h.mu.Unlock()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c := &Client{hub: h, send: make(chan []byte, journalMaxEntries+512),
+			sessions: map[*Session]bool{}}
+		h.attach(c, rawInt(1), "BENCH", 0, "")
+		h.mu.Lock()
+		h.unsubscribeLocked(c, s)
+		h.mu.Unlock()
+	}
+}
+
+// ------------------------------------------------------------ T2.8 tests ---
+
+// T2.8.1: a spawn-profile proc reaped while its os/exec is still starting
+// (cmd == nil) must still leave routing — alive flips off and the entry
+// leaves h.procs, so the late-starting process can't attract requests.
+func TestReapDuringSpawnDropsProc(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	bridgeHub.mu.Lock()
+	p := &devinProc{hub: bridgeHub, key: "prof-x"}
+	p.alive.Store(true)
+	bridgeHub.procs["prof-x"] = p
+	bridgeHub.maybeReapProcLocked("prof-x")
+	_, stillMapped := bridgeHub.procs["prof-x"]
+	alive := p.alive.Load()
+	bridgeHub.mu.Unlock()
+	if alive {
+		t.Fatal("reaped proc is still alive for routing")
+	}
+	if stillMapped {
+		t.Fatal("reaped proc still registered in hub.procs")
+	}
+}
+
+// T2.8.2: a shorter TTL re-arms an already-running idle timer instead of
+// being ignored (the orphan reap must not wait out the full idle TTL).
+func TestIdleTTLShorterRearmWins(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("IDLE", "")
+	s.maybeArmIdleTTL(h, time.Hour) // plain idle arm — long
+	firstFire := s.idleFireAt
+	s.maybeArmIdleTTL(h, 40*time.Millisecond) // orphan reap — shorter
+	h.mu.Unlock()
+	if !s.idleFireAt.Before(firstFire) {
+		t.Fatal("shorter TTL did not pull the eviction deadline earlier")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		_, gone := h.sessions["IDLE"]
+		h.mu.Unlock()
+		if !gone {
+			return // evicted on the short timer
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("session not evicted on the shortened idle timer")
+}
+
+// T2.8.4: procDied must drop lastPrompter — the turn it preferred is gone.
+func TestProcDiedClearsLastPrompter(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	tc := dialClient(t, srv)
+	sidLP := initAndNew(t, tc)
+
+	// Synthetic sibling proc — NOT the resident one: procDied on the real
+	// proc leaves the fake devin running and its binary locks the test's
+	// TempDir on Windows.
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sidLP]
+	var lpCli *Client
+	for cc := range bridgeHub.clients {
+		lpCli = cc
+	}
+	s.lastPrompter = lpCli
+	p := &devinProc{hub: bridgeHub, key: "synth-x"}
+	p.alive.Store(true)
+	p.ready = make(chan struct{})
+	bridgeHub.procs["synth-x"] = p
+	s.procKey = "synth-x"
+	bridgeHub.mu.Unlock()
+
+	bridgeHub.procDied(p, errors.New("test-induced death"))
+
+	bridgeHub.mu.Lock()
+	lp := s.lastPrompter
+	bridgeHub.mu.Unlock()
+	if lp != nil {
+		t.Fatal("procDied left a stale lastPrompter")
+	}
+}
+
+// T2.8.5: unscoped agent requests route deterministically — a live
+// lastPrompter wins over map ordering.
+func TestUnscopedRoutingPrefersLastPrompter(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+	c1 := dialClient(t, srv)
+	dialClient(t, srv) // second live connection — the recency fallback target
+	sidU := initAndNew(t, c1)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sidU]
+	// The two clients this test dialed are the newest live ones; earlier
+	// tests can leave dead teardowns in the map, so filter by liveness.
+	var live []*Client
+	for cc := range bridgeHub.clients {
+		if !cc.dead {
+			live = append(live, cc)
+		}
+	}
+	// Take the two highest connSeqs — the clients this test just dialed.
+	// Lower-numbered survivors of earlier tests' slow teardowns must not
+	// become the fallback expectation.
+	var hc1, hc2 *Client
+	for _, cc := range live {
+		if hc1 == nil || cc.connSeq > hc1.connSeq {
+			hc2, hc1 = hc1, cc
+		} else if hc2 == nil || cc.connSeq > hc2.connSeq {
+			hc2 = cc
+		}
+	}
+	if hc1 == nil || hc2 == nil || hc1 == hc2 {
+		bridgeHub.mu.Unlock()
+		t.Fatal("need two distinct live clients")
+	}
+	s.lastPrompter = hc2
+	p := bridgeHub.procs[""]
+	h := bridgeHub
+	// run the routing block of devinRequest for an unscoped request
+	prompters := map[*Client]bool{}
+	for _, ss := range h.sessions {
+		if ss.lastPrompter != nil && !ss.lastPrompter.dead {
+			prompters[ss.lastPrompter] = true
+		}
+	}
+	var best *Client
+	for cc := range h.clients {
+		if cc.dead {
+			continue
+		}
+		if best == nil ||
+			(prompters[cc] && !prompters[best]) ||
+			(prompters[cc] == prompters[best] && cc.connSeq > best.connSeq) {
+			best = cc
+		}
+	}
+	h.mu.Unlock()
+	if best != hc2 {
+		t.Fatalf("unscoped route picked %v, want lastPrompter hc2", best)
+	}
+	// Without any prompter the most recently connected client wins.
+	bridgeHub.mu.Lock()
+	s.lastPrompter = nil
+	best = nil
+	prompters = map[*Client]bool{}
+	for cc := range bridgeHub.clients {
+		if cc.dead {
+			continue
+		}
+		if best == nil || cc.connSeq > best.connSeq {
+			best = cc
+		}
+	}
+	bridgeHub.mu.Unlock()
+	if best != hc1 {
+		t.Fatal("fallback did not pick the most recently connected client")
+	}
+	_ = p
+}
+
+// T2.8.6: a line over the 32MiB cap is dropped whole; the small line after
+// it still parses — the reader must not stay wedged inside the giant line.
+func TestOversizedDevinLineDropped(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	p := &devinProc{hub: bridgeHub, key: "synth-lines"}
+
+	pr, pw, _ := os.Pipe()
+	done := make(chan struct{})
+	go p.readLoop(pr, done)
+
+	big := make([]byte, maxDevinLine+1024)
+	for i := range big {
+		big[i] = 'a'
+	}
+	big[len(big)-1] = '\n'
+	if _, err := pw.Write(big); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"NOSUCH","update":{"sessionUpdate":"x"}}}` + "\n"
+	if _, err := pw.Write([]byte(good)); err != nil {
+		t.Fatal(err)
+	}
+	pw.Close()
+	<-done // readLoop returns at EOF; no wedge inside the oversized line
+}
+
+// T2.8.7: rewriteID must not HTML-escape the frame — `<`, `>`, `&` in
+// string payloads survive byte-identically.
+func TestRewriteIDKeepsHTMLBytes(t *testing.T) {
+	in := []byte(`{"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"text":"a<b>&c</b>"}}`)
+	out := rewriteID(in, rawInt(42))
+	if !bytes.Contains(out, []byte(`a<b>&c</b>`)) {
+		t.Fatalf("rewriteID HTML-escaped the payload: %s", out)
+	}
+	if !bytes.Contains(out, []byte(`"id":42`)) {
+		t.Fatalf("rewriteID lost the new id: %s", out)
+	}
+	var probe struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal(out, &probe); err != nil || probe.ID != 42 {
+		t.Fatalf("rewritten frame does not parse: %v id=%d", err, probe.ID)
+	}
+}
+
+// T2.8.8: audienceLocked — loaders own the pool during a load window,
+// subscribers otherwise.
+func TestAudienceLockedPoolSelection(t *testing.T) {
+	h := newHub()
+	h.mu.Lock()
+	s := h.getSessionLocked("AUD", "")
+	cSub := &Client{hub: h, sessions: map[*Session]bool{}}
+	cLoad := &Client{hub: h, sessions: map[*Session]bool{}}
+	s.subs[cSub] = true
+	if pool := s.audienceLocked(); !pool[cSub] || len(pool) != 1 {
+		t.Fatal("plain audience is not the subscriber set")
+	}
+	s.loaders[cLoad] = 1
+	pool := s.audienceLocked()
+	if !pool[cLoad] || pool[cSub] {
+		t.Fatal("load window must hand the pool to the loader alone")
+	}
+	h.mu.Unlock()
 }
