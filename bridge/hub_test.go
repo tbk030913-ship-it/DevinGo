@@ -192,6 +192,10 @@ func main() {
 		case "session/load":
 			notifyUpdate(sid, "replay-1")
 			notifyUpdate(sid, "replay-2")
+			if params["testFail"] == true {
+				send(rpc{"jsonrpc": "2.0", "id": id, "error": rpc{"code": -32000, "message": "scripted load failure"}})
+				break
+			}
 			respond(id, sessionConfig())
 		case "session/set_config_option":
 			cid, _ := params["configId"].(string)
@@ -1795,6 +1799,107 @@ func TestLoadResetJournalEpoch(t *testing.T) {
 	}
 	if seenReset {
 		t.Fatal("first load of an empty journal claimed reset:true")
+	}
+}
+
+// A failed re-load must not strand the session on the optimistic empty
+// epoch: the pre-reset journal, byte accounting, next seq and epoch all
+// roll back before the failure itself is journaled.
+func TestFailedSessionLoadRestoresJournalEpoch(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+
+	b := dialClient(t, srv)
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	mustAttachResult(t, b, 1)
+	b.drain(300 * time.Millisecond)
+
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	epochBefore := s.epoch
+	epochStartBefore := s.epochStart
+	nextSeqBefore := s.nextSeq
+	bridgeHub.mu.Unlock()
+
+	a.request(t, 10, "session/load", rpcMsg{
+		"sessionId": sid, "cwd": "C:/proj", "testFail": true,
+	})
+	resp := a.awaitID(t, 10, 20*time.Second)
+	if resp["error"] == nil {
+		t.Fatalf("scripted load failure did not error: %v", resp)
+	}
+
+	resync := b.awaitMethod(t, "_devingo/session_resync", 20*time.Second)
+	params, _ := resync["params"].(rpcMsg)
+	if params["reset"] == true {
+		t.Fatalf("failed load claimed reset:true: %v", params)
+	}
+
+	bridgeHub.mu.Lock()
+	s = bridgeHub.sessions[sid]
+	var chunks, replays int
+	for _, e := range s.journal {
+		if strings.Contains(string(e.frame), "chunk-1") {
+			chunks++
+		}
+		if strings.Contains(string(e.frame), "replay-1") {
+			replays++
+		}
+	}
+	epochAfter := s.epoch
+	epochStartAfter := s.epochStart
+	nextSeqAfter := s.nextSeq
+	bridgeHub.mu.Unlock()
+
+	if epochAfter != epochBefore || epochStartAfter != epochStartBefore {
+		t.Fatalf("failed load changed epoch (%d/%d → %d/%d)",
+			epochBefore, epochStartBefore, epochAfter, epochStartAfter)
+	}
+	if chunks == 0 {
+		t.Fatal("pre-reset history missing after failed load rollback")
+	}
+	if replays != 0 {
+		t.Fatalf("failed load left %d replay frames in the restored journal", replays)
+	}
+	// Exactly two new entries follow the rollback: the resync marker and
+	// the failed load response. Their seqs start at the pre-load high-water.
+	if nextSeqAfter != nextSeqBefore+2 {
+		t.Fatalf("nextSeq = %d, want rollback high-water %d plus resync+response",
+			nextSeqAfter, nextSeqBefore+2)
+	}
+
+	// A fresh attach replays the old epoch, not the failed load's partial replay.
+	c := dialClient(t, srv)
+	c.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	att := mustAttachResult(t, c, 1)
+	lastSeq := uint64(att["lastSeq"].(float64))
+	sawChunk, sawReplay := false, false
+	for {
+		m := c.next(t, 10*time.Second)
+		text := fmt.Sprint(m["params"]) + fmt.Sprint(m["result"])
+		if strings.Contains(text, "chunk-1") {
+			sawChunk = true
+		}
+		if strings.Contains(text, "replay-1") {
+			sawReplay = true
+		}
+		if seq, _ := m["_seq"].(float64); uint64(seq) >= lastSeq {
+			break
+		}
+	}
+	if !sawChunk {
+		t.Fatal("attach after failed load did not replay the pre-reset history")
+	}
+	if sawReplay {
+		t.Fatal("attach after failed load replayed the failed load's partial history")
 	}
 }
 

@@ -95,6 +95,18 @@ type journalEntry struct {
 	wrapped []byte
 }
 
+// journalSnapshot is the pre-reset journal state of a session/load epoch
+// transaction. Entries are immutable once appended, so copying the slice of
+// entry values is enough — the frames they point at must not be rewritten.
+type journalSnapshot struct {
+	journal    []journalEntry
+	jBytes     int
+	nextSeq    uint64
+	epoch      uint64
+	epochStart uint64
+	loadReset  bool
+}
+
 // agentReq is an unanswered agent->client request (a permission prompt or a
 // fs/terminal callback). It outlives individual client connections: the
 // first client to reply wins, everyone else gets permission_resolved.
@@ -165,7 +177,13 @@ type Session struct {
 	epoch      uint64
 	epochStart uint64
 	loadReset  bool // a reset happened for the in-flight load(s); consumed by the next resync
-	pending      map[int64]*agentReq
+	// A load reset is transactional: the replay streams into the optimistic
+	// new epoch, but the pre-reset journal is restored when every overlapping
+	// load fails. loadResetSuccess records that at least one load in the
+	// transaction succeeded; only then is the new epoch committed.
+	loadSnapshot     *journalSnapshot
+	loadResetSuccess bool
+	pending          map[int64]*agentReq
 	lastInfo     json.RawMessage // last session/new|load result (configOptions etc.), kept current by syncConfigLocked
 	lastPrompter *Client         // preferred target for non-permission agent requests
 	idleSince    time.Time       // when it last became idle (no subs/in-flight/pending)
@@ -908,18 +926,29 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 			}
 		case "session/load":
 			s.loaders[c]++
-			if len(s.journal) > 0 {
+			if len(s.journal) > 0 && s.loadSnapshot == nil {
 				// Re-load of an already-journaled session: devin's replay
 				// IS the same history — appending it would double every
-				// transcript. Clear the journal so the replay becomes the
-				// new canonical epoch (T2.4); seqs keep climbing so old
-				// cursors stay serviceable, and the resync at load end
-				// carries reset:true for epoch-aware clients.
+				// transcript. Optimistically clear the journal so the replay
+				// becomes the new canonical epoch (T2.4), but keep the old
+				// state snapshotted until a load succeeds; a failed load must
+				// leave the pre-reset journal attachable. Overlapping loads
+				// join this one transaction instead of resetting the replay
+				// epoch a second time.
+				s.loadSnapshot = &journalSnapshot{
+					journal:    append([]journalEntry(nil), s.journal...),
+					jBytes:     s.jBytes,
+					nextSeq:    s.nextSeq,
+					epoch:      s.epoch,
+					epochStart: s.epochStart,
+					loadReset:  s.loadReset,
+				}
 				s.journal = nil
 				s.jBytes = 0
 				s.epoch++
 				s.epochStart = s.nextSeq
 				s.loadReset = true
+				s.loadResetSuccess = false
 			}
 		}
 	}
@@ -948,6 +977,12 @@ func (h *Hub) forwardToDevin(c *Client, p *devinProc, head rpcHead, data []byte)
 				s.loaders[c]--
 				if s.loaders[c] == 0 {
 					delete(s.loaders, c)
+				}
+				if len(s.loaders) == 0 {
+					// The write failed before devin could answer; with no
+					// overlapping load left to succeed, the optimistic epoch
+					// rolls back here rather than surviving as an empty journal.
+					s.finishLoadResetLocked(false)
 				}
 			}
 			// Whatever state the request claimed is rolled back above; a
@@ -1182,7 +1217,16 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			}
 			s.lastInfo = append(json.RawMessage(nil), head.Result...)
 		}
-		if len(s.loaders) == 0 {
+		loadsDone := len(s.loaders) == 0
+		resetCommitted := false
+		if loadsDone {
+			// Failed loads roll the optimistic epoch back before the resync
+			// marker and this response are journaled: old history must stay
+			// exactly attachable, with sequence allocation resuming at the
+			// pre-load high-water mark.
+			resetCommitted = s.finishLoadResetLocked(!failed)
+		}
+		if loadsDone {
 			// The delivery pool flips back to subscribers — but everything
 			// journaled during the load window was pushed to loaders only.
 			// Replay and live traffic are indistinguishable inside the
@@ -1192,13 +1236,12 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			// and failure alike; journaled so a kicked/reconnecting
 			// subscriber sees the same hint. The loader itself is excluded
 			// — it already holds the full replay.
-			// reset:true (T2.4) marks a load that restarted the journal
-			// epoch — incremental cursors would duplicate the transcript;
-			// epoch-aware clients re-read from afterSeq=0 instead. Only a
-			// SUCCESSFUL load claims the reset: a failed one leaves
-			// pre-reset transcripts the best available copy.
+			// reset:true (T2.4) marks a load whose epoch was COMMITTED by a
+			// successful response — incremental cursors would duplicate the
+			// transcript, so epoch-aware clients re-read from afterSeq=0.
+			// A failed load rolled the epoch back and must never claim it.
 			params := map[string]any{"sessionId": s.id, "epoch": s.epoch}
-			if s.loadReset && !failed {
+			if resetCommitted {
 				params["reset"] = true
 			}
 			s.loadReset = false
@@ -1950,6 +1993,35 @@ func (s *Session) earliestSeq() uint64 {
 		return s.nextSeq // nothing journaled yet
 	}
 	return s.journal[0].seq
+}
+
+// finishLoadResetLocked settles the optimistic journal epoch once the last
+// overlapping session/load answered. Any success commits the new epoch by
+// dropping the snapshot; otherwise every transactional field rewinds to the
+// pre-load state. It reports whether a reset epoch was committed.
+func (s *Session) finishLoadResetLocked(success bool) bool {
+	if success {
+		s.loadResetSuccess = true
+	}
+	snap := s.loadSnapshot
+	if snap == nil {
+		s.loadResetSuccess = false
+		return false
+	}
+	if s.loadResetSuccess {
+		s.loadSnapshot = nil
+		s.loadResetSuccess = false
+		return true
+	}
+	s.journal = snap.journal
+	s.jBytes = snap.jBytes
+	s.nextSeq = snap.nextSeq
+	s.epoch = snap.epoch
+	s.epochStart = snap.epochStart
+	s.loadReset = snap.loadReset
+	s.loadSnapshot = nil
+	s.loadResetSuccess = false
+	return false
 }
 
 func (s *Session) hasEntry(seq uint64) bool {
