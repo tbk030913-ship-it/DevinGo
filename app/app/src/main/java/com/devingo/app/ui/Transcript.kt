@@ -43,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -62,6 +64,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -79,6 +82,7 @@ import com.devingo.app.Turn
 import com.devingo.app.TurnTiming
 import com.devingo.app.UiState
 import com.devingo.app.WorkEntry
+import com.devingo.app.isActiveTool
 import com.devingo.app.ui.theme.DevinGoColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -168,16 +172,23 @@ private fun truncate(text: String, maxLength: Int): String {
 @Composable
 internal fun Transcript(
     model: TranscriptModel,
-    tail: ChatItem?,
+    /**
+     * T3.1: the streaming tail as a STATE — rows read `.value` only when
+     * their item can actually be the tail (the model's last item), so a
+     * chunk invalidates exactly the one row it grows instead of every row
+     * the tail used to be passed to.
+     */
+    tail: State<ChatItem?>,
     ui: UiState,
     pendingPermission: PendingPermission?,
     pendingElicitation: PendingElicitation?,
     /** A7.6: the secret card's ask — the status line's third wait state. */
     pendingSecret: PendingSecret?,
     timings: Map<Long, TurnTiming>,
-    expandedWork: Map<Long, Boolean>,
+    /** T3.8: keyed by [Turn.stableKey] so expansion survives a replay. */
+    expandedWork: Map<String, Boolean>,
     queued: List<QueuedPrompt>,
-    onToggleWork: (Long) -> Unit,
+    onToggleWork: (String) -> Unit,
     /** N6.1: a turn/file opens the native review sheet (turnKey, filePath?). */
     onReviewDiff: (Long, String?) -> Unit,
     onUserLongPress: (ChatItem) -> Unit,
@@ -276,9 +287,15 @@ internal fun Transcript(
                             ui, pendingPermission, pendingElicitation, pendingSecret,
                         )
                         is RowKind.User -> {
-                            val m = itemById[row.itemId]
-                                ?.let { if (tail?.id == it.id) tail else it }
-                                ?: return@items
+                            val base = itemById[row.itemId] ?: return@items
+                            // T3.1: the tail is always the model's last item —
+                            // only that row reads the streaming state, so a
+                            // chunk recomposes one row instead of all of them.
+                            val m = if (row.itemId == lastItemId) {
+                                tail.value?.takeIf { it.id == base.id } ?: base
+                            } else {
+                                base
+                            }
                             FreshEntry(m, rise = true) {
                                 UserBubble(
                                     m,
@@ -288,9 +305,12 @@ internal fun Transcript(
                             }
                         }
                         is RowKind.Body -> {
-                            val m = itemById[row.itemId]
-                                ?.let { if (tail?.id == it.id) tail else it }
-                                ?: return@items
+                            val base = itemById[row.itemId] ?: return@items
+                            val m = if (row.itemId == lastItemId) {
+                                tail.value?.takeIf { it.id == base.id } ?: base
+                            } else {
+                                base
+                            }
                             val streaming = ui.running && m.id == lastItemId &&
                                 m.kind == Kind.Agent
                             if (m.kind == Kind.Agent) {
@@ -350,10 +370,13 @@ internal fun Transcript(
                             WorkRow(
                                 turn = turn,
                                 tail = tail,
+                                tailItemId = lastItemId,
                                 live = row.live,
                                 timing = timing,
-                                expanded = expandedWork[turn.key] == true,
-                                onToggle = { onToggleWork(turn.key) },
+                                // T3.8: expansion keys off the replay-stable
+                                // user-text key, not the regenerated item id.
+                                expanded = expandedWork[turn.stableKey] == true,
+                                onToggle = { onToggleWork(turn.stableKey) },
                                 // N6.1 — the pill opens the review sheet
                                 // scoped to this turn.
                                 onShowDiff = { onReviewDiff(turn.key, null) },
@@ -442,15 +465,52 @@ private fun StatusLine(
 // ---- work row ------------------------------------------------------------------
 
 /**
+ * The live turn's per-second "m:ss" ticker (T3.5) — a genuine leaf: the
+ * ticking state is read only inside this non-inline composable, so the 1Hz
+ * update recomposes this text alone instead of the whole WorkRow (Row and
+ * Column are inline — they share their caller's recompose scope, which is
+ * why the timer used to drag the entire row along). Tabular figures keep
+ * the width — and everything laid out after it — perfectly still.
+ */
+@Composable
+internal fun LiveElapsedText(
+    startedAtMs: Long,
+    style: TextStyle,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    // Seed from startedAtMs so a freshly composed row never flashes 0:00.
+    var elapsed by remember(startedAtMs) {
+        mutableIntStateOf(((System.currentTimeMillis() - startedAtMs) / 1000).toInt())
+    }
+    LaunchedEffect(startedAtMs) {
+        while (true) {
+            delay(1000)
+            elapsed = ((System.currentTimeMillis() - startedAtMs) / 1000).toInt()
+        }
+    }
+    Text(
+        "${elapsed / 60}:${(elapsed % 60).toString().padStart(2, '0')}",
+        style = style.copy(fontFeatureSettings = "tnum"),
+        color = color,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
+/**
  * The single "> 工作了 N 秒" row closing each turn (or the live "工作中"
  * state). Tap expands the turn's steps + diff cards inline, right under the
- * header inside the same lazy item. The per-second timer lives here in a
- * leaf composable.
+ * header inside the same lazy item. The per-second timer ticks inside
+ * [LiveElapsedText] alone.
  */
 @Composable
 private fun WorkRow(
     turn: Turn,
-    tail: ChatItem?,
+    tail: State<ChatItem?>,
+    /** The model's last item id — the only item the streaming tail can be. */
+    tailItemId: Long?,
     live: Boolean,
     timing: TurnTiming?,
     expanded: Boolean,
@@ -466,27 +526,36 @@ private fun WorkRow(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    // T3.1: the streaming tail is always the model's last message — when it
+    // is a work item at all, it is this turn's LAST one. Rows that can't
+    // contain it never read the state, so a chunk recomposes only the
+    // tail-owning row instead of every visible WorkRow.
+    val tailItem = if (tailItemId != null && turn.work.lastOrNull()?.id == tailItemId) {
+        tail.value
+    } else {
+        null
+    }
     // A still-streaming tail item shows its newest text — the model's copy
     // is only refreshed on structural changes.
-    val items = remember(turn.work, tail) {
-        turn.work.map { if (it.id == tail?.id) tail else it }
+    val items = remember(turn.work, tailItem) {
+        turn.work.map { if (it.id == tailItem?.id) tailItem else it }
     }
     // Same overlay for the grouped render list.
-    val entries = remember(turn.workEntries, tail) {
-        if (tail == null) {
+    val entries = remember(turn.workEntries, tailItem) {
+        if (tailItem == null) {
             turn.workEntries
         } else {
             turn.workEntries.map { e ->
                 when (e) {
                     is WorkEntry.Step ->
-                        if (e.item.id == tail.id) WorkEntry.Step(tail) else e
+                        if (e.item.id == tailItem.id) WorkEntry.Step(tailItem) else e
                     is WorkEntry.ToolGroup ->
-                        if (e.items.none { it.id == tail.id }) {
+                        if (e.items.none { it.id == tailItem.id }) {
                             e
                         } else {
                             WorkEntry.ToolGroup(
                                 e.key, e.toolKind,
-                                e.items.map { if (it.id == tail.id) tail else it },
+                                e.items.map { if (it.id == tailItem.id) tailItem else it },
                             )
                         }
                 }
@@ -496,37 +565,19 @@ private fun WorkRow(
     val failed = turn.failed
     val (diffAdd, diffDel) = turn.diffStats
     val startedAt = timing?.start ?: 0L
-    // Live elapsed seconds — ticks once per second while this row is live.
-    // Seed from startedAt so a re-composed row never flashes 0:00.
-    var elapsed by remember(live, startedAt) {
-        mutableIntStateOf(
-            if (live && startedAt > 0L) {
-                ((System.currentTimeMillis() - startedAt) / 1000).toInt()
-            } else {
-                0
-            },
-        )
-    }
-    LaunchedEffect(live, startedAt) {
-        if (!live || startedAt <= 0L) return@LaunchedEffect
-        while (true) {
-            delay(1000)
-            elapsed = ((System.currentTimeMillis() - startedAt) / 1000).toInt()
-        }
-    }
     // t3code liveToolActivitySummary: the label IS the current activity —
     // the in-progress tool's action verbatim. Between tools the row must
     // never blank (t3 labels latestActivity regardless of status): a
     // streaming reply reads 回复中, anything else 思考中 — a missing line
     // reads as frozen. Note Agent items live in turn.body, not turn.work.
-    val lastTool = items.lastOrNull {
-        it.kind == Kind.Tool && it.status == "in_progress"
-    }
+    val lastTool = items.lastOrNull { it.isActiveTool() }
     val toolStep = lastTool?.text?.takeIf { it.isNotBlank() }
     val isExec = toolStep != null && lastTool?.toolKind == "execute"
     val currentStep = toolStep
         ?: if (!live) null
-        else if (turn.body.lastOrNull()?.kind == Kind.Agent) "回复中"
+        // T4.1: skip transport banners — a mid-turn reconnect must not flip
+        // a streaming reply's label back to 思考中.
+        else if (turn.body.lastOrNull { !it.transport }?.kind == Kind.Agent) "回复中"
         else "思考中"
 
     // t3code's exposed thought: the newest non-empty reasoning, flattened
@@ -625,21 +676,27 @@ private fun WorkRow(
                 )
                 Spacer(Modifier.width(6.dp))
                 if (live) {
-                    Text(
-                        // No turn start (e.g. a remote turn we never saw the
-                        // prompt for) → no elapsed; "0:00" would just freeze.
-                        if (startedAt > 0L) {
-                            "工作中 · ${elapsed / 60}:" +
-                                (elapsed % 60).toString().padStart(2, '0')
-                        } else {
-                            "工作中"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f, fill = false).steppedShimmer(),
-                    )
+                    ) {
+                        Text(
+                            // No turn start (e.g. a remote turn we never saw
+                            // the prompt for) → no elapsed; "0:00" would freeze.
+                            if (startedAt > 0L) "工作中 · " else "工作中",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = cs.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (startedAt > 0L) {
+                            LiveElapsedText(
+                                startedAtMs = startedAt,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         // t3code "Worked for Xs · N steps" — both when known.

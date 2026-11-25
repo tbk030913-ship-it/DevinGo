@@ -22,10 +22,28 @@ data class Turn(
     val workEntries: List<WorkEntry>,
     /** Failed tool calls — the WorkRow's "· N 个失败" badge. */
     val failed: Int,
-) {
-    /** Turn-level +A/−R over all work diffs; computed once on first render. */
-    val diffStats: Pair<Int, Int> by lazy { workDiffStats(work) }
-}
+    /**
+     * Turn-level +A/−R, merged per file (first old → latest new) and summed —
+     * the same net numbers the review sheet shows. Computed in [buildTurns]
+     * on the Default dispatcher, never in composition (T3.2).
+     */
+    val diffStats: Pair<Int, Int>,
+    /** Distinct file paths this turn's tool diffs touched. */
+    val filesChanged: Int,
+    /**
+     * Replay-stable expansion key (T3.8): item ids regenerate on a
+     * `session/load` replay, so expansion state keys off the user text's
+     * hash plus its occurrence ordinal instead — `"u<hash>#<n>"`. Turns
+     * without a user item fall back to the (unstable) item id; they are
+     * system-banner turns that almost never carry expandable work.
+     */
+    val stableKey: String,
+)
+
+/** A tool call still in flight — created `pending` or reported `in_progress`
+ *  (T4.1: tools can jump pending → completed, so both read as active). */
+internal fun ChatItem.isActiveTool(): Boolean =
+    kind == Kind.Tool && (status == "pending" || status == "in_progress")
 
 /**
  * One row of the expanded work log. [Step] is a single thought/tool call;
@@ -88,19 +106,37 @@ internal fun buildTurns(messages: List<ChatItem>): List<Turn> {
     val turns = mutableListOf<Turn>()
     var user: ChatItem? = null
     var body = mutableListOf<ChatItem>()
+    // T3.8: occurrence ordinals for the replay-stable expansion key — same
+    // user text sent twice keys apart, and a replay reproduces the same
+    // ordinals because history order is preserved.
+    val userTextOccurrences = HashMap<String, Int>()
     fun flush() {
         if (user != null || body.isNotEmpty()) {
             val work = body.filter {
                 it.kind == Kind.Thought || it.kind == Kind.Tool ||
                     it.kind == Kind.Answered
             }
+            val key = user?.id ?: body.firstOrNull()?.id ?: 0L
+            val stableKey = user?.let { u ->
+                val ordinal = userTextOccurrences.getOrDefault(u.text, 0)
+                userTextOccurrences[u.text] = ordinal + 1
+                "u${u.text.hashCode()}#$ordinal"
+            } ?: "k$key"
+            val diffs = work.flatMap { it.diffs }
+            // Warm the raw per-diff entries here on the Default dispatcher —
+            // DiffCard reads them later on the main thread as cache hits.
+            diffs.forEach { DiffStatsCache.stats(it.oldText, it.newText) }
+            val (stats, files) = mergedDiffStats(diffs)
             turns += Turn(
-                user?.id ?: body.firstOrNull()?.id ?: 0L,
+                key,
                 user,
                 body.toList(),
                 work,
                 groupWorkEntries(work),
                 failedCount(work),
+                stats,
+                files,
+                stableKey,
             )
         }
         body = mutableListOf()
@@ -232,13 +268,22 @@ internal fun buildTranscriptModel(
         lastItemId = messages.lastOrNull()?.id,
         lastUserId = messages.lastOrNull { it.kind == Kind.User }?.id,
         runningDetail = run {
-            val action = messages
-                .lastOrNull { it.kind == Kind.Tool && it.status == "in_progress" }
+            // T4.1: only the LAST turn speaks — an in_progress tool orphaned
+            // in an earlier (interrupted) turn must not pin the label, and a
+            // thought from an hour ago is not the current activity either.
+            // Newest activity in time order: an active (pending/in_progress)
+            // tool wins outright; otherwise the latest non-transport item
+            // reads as 思考中 (thought) or 回复中 (agent text). Transport
+            // banners (connect/restore) aren't activity — scanning them
+            // would blank the label exactly across a mid-turn reconnect.
+            val lastBody = turns.lastOrNull()?.body.orEmpty()
+            val action = lastBody
+                .lastOrNull { it.isActiveTool() }
                 ?.text?.takeIf { it.isNotBlank() }
-                ?: if (messages.lastOrNull { it.kind == Kind.Thought } != null) {
-                    "思考中"
-                } else {
-                    null
+                ?: when (lastBody.lastOrNull { !it.transport }?.kind) {
+                    Kind.Thought -> "思考中"
+                    Kind.Agent -> "回复中"
+                    else -> null
                 }
             // The live turn's step count — same N the WorkRow fold shows;
             // it accumulates, so the capsule/notification read as progress,
@@ -257,13 +302,74 @@ internal fun buildTranscriptModel(
 
 // ---- diff stats (shared by WorkRow badges and DiffCard) --------------------
 
-/** Multiset line difference → (added, removed); spec §B stats rule. */
-internal fun diffStatsOf(diffs: List<ToolDiff>): Pair<Int, Int> {
-    var added = 0
-    var removed = 0
-    diffs.forEach { d ->
-        val oldLines = d.oldText?.lineSequence()?.toList().orEmpty()
-        val newLines = d.newText.lineSequence().toList()
+/**
+ * One (oldText, newText) pair's precomputed line stats: the multiset +/−
+ * the diff pills show plus both sides' line counts (DiffCard's tooLarge
+ * check reads them instead of scanning on the main thread).
+ */
+@Immutable
+data class ToolDiffStats(
+    val added: Int,
+    val removed: Int,
+    val oldLines: Int,
+    val newLines: Int,
+)
+
+/**
+ * Global line-stats cache keyed by content hash (never the texts themselves —
+ * keys must not pin megabytes of file content for the process's lifetime).
+ * Populated on the Default dispatcher inside [buildTurns]/[buildSessionDiffs];
+ * the UI only ever reads warm entries. A hash collision costs a wrong +/−
+ * badge and nothing else — accepted per the v0.2.4 spec.
+ */
+internal object DiffStatsCache {
+    private const val MAX_ENTRIES = 512
+
+    private data class CacheKey(
+        val oldHash: Int,
+        val newHash: Int,
+        val oldLen: Int,
+        val newLen: Int,
+    ) {
+        constructor(oldText: String?, newText: String) : this(
+            oldText?.hashCode() ?: 0,
+            newText.hashCode(),
+            oldText?.length ?: -1,
+            newText.length,
+        )
+    }
+
+    private val cache = object : LinkedHashMap<CacheKey, ToolDiffStats>(64, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<CacheKey, ToolDiffStats>?,
+        ): Boolean = size > MAX_ENTRIES
+    }
+    private val lock = Any()
+
+    /** Test hook: how many real line scans happened (cache misses). */
+    internal val computationCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun stats(oldText: String?, newText: String): ToolDiffStats {
+        val key = CacheKey(oldText, newText)
+        synchronized(lock) {
+            cache[key]?.let { return it }
+        }
+        val computed = computeLineStats(oldText, newText)
+        computationCount.incrementAndGet()
+        synchronized(lock) {
+            // A concurrent loser overwrite is harmless — same input, same value.
+            cache[key] = computed
+        }
+        return computed
+    }
+
+    /** Multiset line difference + line counts of one old/new pair — the
+     *  exact counting rule the pre-cache implementation ran per frame. */
+    private fun computeLineStats(oldText: String?, newText: String): ToolDiffStats {
+        val oldLines = oldText?.lineSequence()?.toList().orEmpty()
+        val newLines = newText.lineSequence().toList()
+        var added = 0
+        var removed = 0
         val oldLeft = oldLines.groupingBy { it }.eachCount().toMutableMap()
         newLines.forEach { line ->
             val c = oldLeft[line] ?: 0
@@ -274,34 +380,62 @@ internal fun diffStatsOf(diffs: List<ToolDiff>): Pair<Int, Int> {
             val c = newLeft[line] ?: 0
             if (c > 0) newLeft[line] = c - 1 else removed++
         }
+        return ToolDiffStats(added, removed, oldLines.size, newLines.size)
     }
-    return added to removed
 }
 
-/** Turn-level +A/−R shown on the WorkRow header. */
-internal fun workDiffStats(items: List<ChatItem>): Pair<Int, Int> =
-    diffStatsOf(items.flatMap { it.diffs })
+/**
+ * This diff's precomputed line stats (contract C4's `added`/`removed`/
+ * `oldLines` — [ToolDiff] itself lives outside the transcript module, so
+ * the fields ride the content-keyed cache instead). Warm entries are
+ * guaranteed for any diff that passed through [buildTurns].
+ */
+internal fun ToolDiff.lineStats(): ToolDiffStats = DiffStatsCache.stats(oldText, newText)
+
+/** Merge diffs by path: first reported oldText, latest newText per path,
+ *  in first-appearance order. */
+private fun mergeByPath(diffs: List<ToolDiff>): LinkedHashMap<String, Pair<String?, String>> {
+    val merged = LinkedHashMap<String, Pair<String?, String>>()
+    diffs.forEach { d ->
+        val prev = merged[d.path]
+        // `prev?.first ?: d.oldText` would be wrong here: a file CREATED in
+        // this merge scope carries first=null, and the elvis would adopt the
+        // next edit's oldText — turning net creation into a phantom edit.
+        merged[d.path] = (if (prev != null) prev.first else d.oldText) to d.newText
+    }
+    return merged
+}
+
+/**
+ * Net per-file +A/−R summed over [diffs], plus the distinct file count —
+ * cache-backed, so a rebuild only rescans content that actually changed.
+ */
+private fun mergedDiffStats(diffs: List<ToolDiff>): Pair<Pair<Int, Int>, Int> {
+    if (diffs.isEmpty()) return (0 to 0) to 0
+    val merged = mergeByPath(diffs)
+    var added = 0
+    var removed = 0
+    for ((_, texts) in merged) {
+        val s = DiffStatsCache.stats(texts.first, texts.second)
+        added += s.added
+        removed += s.removed
+    }
+    return (added to removed) to merged.size
+}
 
 /**
  * Merge tool diffs by path — first reported [ToolDiff.oldText], latest
  * [ToolDiff.newText], multiset +/− counts. Path order = first appearance.
  */
 private fun mergeDiffsByPath(diffs: List<ToolDiff>): List<SessionFileDiff> {
-    val merged = LinkedHashMap<String, Pair<String?, String>>()
-    diffs.forEach { d ->
-        val prev = merged[d.path]
-        merged[d.path] = (prev?.first ?: d.oldText) to d.newText
-    }
-    return merged.map { (path, texts) ->
-        val (added, removed) = diffStatsOf(
-            listOf(ToolDiff(path, texts.first, texts.second)),
-        )
+    return mergeByPath(diffs).map { (path, texts) ->
+        val s = DiffStatsCache.stats(texts.first, texts.second)
         SessionFileDiff(
             path = path,
             oldText = texts.first,
             newText = texts.second,
-            additions = added,
-            deletions = removed,
+            additions = s.added,
+            deletions = s.removed,
         )
     }
 }
