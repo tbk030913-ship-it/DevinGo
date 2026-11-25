@@ -1827,78 +1827,6 @@ func TestLoadResetJournalEpoch(t *testing.T) {
 	}
 }
 
-// Reset recovery may need devin's whole-transcript replay when the journal's
-// fresh epoch outgrew the ring. That recovery replay is local repair, not a
-// new canonical history: recoveryOnly keeps the original epoch and rolls the
-// replay body out of the journal on success.
-func TestRecoveryOnlyLoadDoesNotResetJournalEpoch(t *testing.T) {
-	setupHub(t, fakeDevin(t))
-	srv := newTestServer(t)
-
-	a := dialClient(t, srv)
-	sid := initAndNew(t, a)
-	a.request(t, 9, "session/prompt", rpcMsg{
-		"sessionId": sid,
-		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
-	})
-	a.awaitID(t, 9, 20*time.Second)
-
-	bridgeHub.mu.Lock()
-	s := bridgeHub.sessions[sid]
-	epochBefore := s.epoch
-	epochStartBefore := s.epochStart
-	nextSeqBefore := s.nextSeq
-	bridgeHub.mu.Unlock()
-
-	a.request(t, 10, "session/load", rpcMsg{
-		"sessionId": sid,
-		"cwd":       "C:/proj",
-		"_meta":     rpcMsg{"devingo/recoveryOnly": true},
-	})
-	resp := a.awaitID(t, 10, 20*time.Second)
-	if resp["error"] != nil {
-		t.Fatalf("recoveryOnly load failed: %v", resp["error"])
-	}
-
-	bridgeHub.mu.Lock()
-	s = bridgeHub.sessions[sid]
-	var originalChunks, replayCopies int
-	var replayFrames []string
-	for _, e := range s.journal {
-		if strings.Contains(string(e.frame), "chunk-1") {
-			originalChunks++
-		}
-		if strings.Contains(string(e.frame), "replay-1") {
-			replayCopies++
-			replayFrames = append(replayFrames,
-				fmt.Sprintf("seq=%d kind=%c %s", e.seq, e.kind, e.frame))
-		}
-	}
-	epoch, epochStart := s.epoch, s.epochStart
-	bridgeHub.mu.Unlock()
-
-	if epoch != epochBefore || epochStart != epochStartBefore {
-		t.Fatalf("recovery load changed epoch (%d,%d) -> (%d,%d)",
-			epochBefore, epochStartBefore, epoch, epochStart)
-	}
-	if originalChunks == 0 {
-		t.Fatal("recovery load discarded the canonical pre-load journal")
-	}
-	if replayCopies != 0 {
-		t.Fatalf("recovery replay body journaled %d copies (load started at nextSeq %d); want rolled back: %v",
-			replayCopies, nextSeqBefore, replayFrames)
-	}
-
-	// Because no reset epoch was minted, the canonical journal remains directly
-	// attachable from zero after recovery.
-	b := dialClient(t, srv)
-	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
-	att := mustAttachResult(t, b, 1)
-	if att["needLoad"] == true {
-		t.Fatalf("journal still needs load after recoveryOnly success: %v", att)
-	}
-}
-
 // A failed re-load must not strand the session on the optimistic empty
 // epoch: the pre-reset journal, byte accounting and epoch roll back before
 // the failure itself is journaled. nextSeq deliberately does NOT rewind —
@@ -2459,6 +2387,124 @@ func TestAttachResultResetSignal(t *testing.T) {
 	incremental := mustAttachResult(t, b, 3)
 	if incremental["reset"] == true {
 		t.Fatalf("in-epoch attach claimed reset: %v", incremental)
+	}
+}
+
+// P1-3: when a committed reset epoch itself no longer fits the ring, a
+// pre-reset cursor's needLoad must carry reset:true — the client needs the
+// replacement epoch rather than its own tail, and even that replacement is
+// unservable, so the client must surface a terminal error instead of
+// reloading into a divergent transcript. In-epoch truncation stays a plain
+// needLoad.
+func TestNeedLoadCarriesResetWhenEpochUnservable(t *testing.T) {
+	setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "hi"}},
+	})
+	a.awaitID(t, 9, 20*time.Second)
+	a.request(t, 10, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	a.awaitID(t, 10, 20*time.Second)
+
+	// Ring eviction past the epoch start: even the replacement epoch no
+	// longer fits, so no cursor can be served a coherent history.
+	bridgeHub.mu.Lock()
+	s := bridgeHub.sessions[sid]
+	epochStart := s.epochStart
+	for len(s.journal) > 1 {
+		s.jBytes -= len(s.journal[0].frame)
+		s.journal = s.journal[1:]
+	}
+	earliest := s.earliestSeq()
+	bridgeHub.mu.Unlock()
+	if epochStart <= 1 {
+		t.Fatalf("test setup: epochStart = %d, want > 1 after the re-load", epochStart)
+	}
+	if earliest <= epochStart {
+		t.Fatalf("test setup: earliest = %d still reaches epoch start %d", earliest, epochStart)
+	}
+
+	b := dialClient(t, srv)
+
+	// afterSeq=0 predates the epoch: the replacement it needs is unservable.
+	b.request(t, 1, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": 0})
+	res := mustAttachResult(t, b, 1)
+	if res["needLoad"] != true || res["reset"] != true {
+		t.Fatalf("oversized-epoch attach afterSeq=0: %v, want needLoad+reset", res)
+	}
+
+	// A pre-reset cursor is the same unservable replacement.
+	b.request(t, 2, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": epochStart - 1})
+	res = mustAttachResult(t, b, 2)
+	if res["needLoad"] != true || res["reset"] != true {
+		t.Fatalf("pre-reset cursor on oversized epoch: %v, want needLoad+reset", res)
+	}
+
+	// An in-epoch truncated cursor is ordinary truncation: needLoad without
+	// reset — the client still has the live tail and only its backlog gap is
+	// unservable.
+	inEpochCursor := earliest - 2
+	if inEpochCursor < epochStart {
+		t.Fatalf("test setup: no truncated in-epoch cursor (earliest %d, epochStart %d)",
+			earliest, epochStart)
+	}
+	b.request(t, 3, "_devingo/attach", rpcMsg{"sessionId": sid, "afterSeq": inEpochCursor})
+	res = mustAttachResult(t, b, 3)
+	if res["needLoad"] != true {
+		t.Fatalf("in-epoch truncated cursor: needLoad=%v, want true (%v)", res["needLoad"], res)
+	}
+	if res["reset"] == true {
+		t.Fatalf("in-epoch truncation claimed reset: %v", res)
+	}
+}
+
+// A permission still open across a session/load is re-delivered to the
+// loader when the load commits: the reloaded transcript is rebuilt from
+// devin's replay, which never includes the bridge-originated request, so
+// without re-delivery the card would silently vanish from the reloaded
+// client. The copy is id-keyed like attach's re-delivery — no _seq.
+func TestLoadCompletionRedeliversPendingRequests(t *testing.T) {
+	stats := setupHub(t, fakeDevin(t))
+	srv := newTestServer(t)
+
+	a := dialClient(t, srv)
+	sid := initAndNew(t, a)
+	a.request(t, 9, "session/prompt", rpcMsg{
+		"sessionId": sid,
+		"prompt":    []any{rpcMsg{"type": "text", "text": "PERM please"}},
+	})
+	perm := a.awaitMethod(t, "session/request_permission", 20*time.Second)
+	if perm["_seq"] == nil {
+		t.Fatal("live permission request missing _seq")
+	}
+
+	// Reload with the permission still unanswered.
+	a.request(t, 10, "session/load", rpcMsg{"sessionId": sid, "cwd": "C:/proj"})
+	a.awaitID(t, 10, 20*time.Second)
+
+	// The re-delivered copy carries the same id and no _seq.
+	again := a.awaitMethod(t, "session/request_permission", 20*time.Second)
+	if again["_seq"] != nil {
+		t.Fatalf("re-delivered permission carries _seq=%v, want unsequenced", again["_seq"])
+	}
+	if fmt.Sprint(again["id"]) != fmt.Sprint(perm["id"]) {
+		t.Fatalf("re-delivered permission id %v, want %v", again["id"], perm["id"])
+	}
+
+	// It is still answerable, exactly once.
+	a.send(t, rpcMsg{"jsonrpc": "2.0", "id": again["id"], "result": rpcMsg{
+		"outcome": rpcMsg{"outcome": "selected", "optionId": "o1"},
+	}})
+	deadline := time.Now().Add(5 * time.Second)
+	for countStats(t, stats, `"id":910`) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := countStats(t, stats, `"id":910`); n != 1 {
+		t.Fatalf("devin received %d permission replies, want 1", n)
 	}
 }
 

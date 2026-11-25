@@ -146,10 +146,6 @@ type clientReq struct {
 	// never completes the replay. Stopped by releaseFlightLocked; the timer
 	// re-validates the pending entry before killing anything.
 	loadTimer *time.Timer
-	// recoveryOnly session/load: stream devin's replay to the requester but
-	// roll the optimistic journal transaction back on success instead of
-	// minting another reset epoch (used when the fresh epoch outgrew the ring).
-	recoveryOnly bool
 }
 
 type callResult struct {
@@ -352,20 +348,6 @@ func spawnProfile(head rpcHead) (agentType, refusalFallback, reject string) {
 		refusalFallback = meta.RefusalFallback
 	}
 	return agentType, refusalFallback, ""
-}
-
-// recoveryOnlyLoad reads the opt-in gateway-private load mode:
-// params._meta {"devingo/recoveryOnly": true}. The key is namespaced like
-// the spawn profile and ignored by devin; the bridge strips its journal
-// meaning by rolling the load transaction back after a successful replay.
-func recoveryOnlyLoad(head rpcHead) bool {
-	if len(head.Params.Meta) == 0 {
-		return false
-	}
-	var meta struct {
-		RecoveryOnly bool `json:"devingo/recoveryOnly"`
-	}
-	return json.Unmarshal(head.Params.Meta, &meta) == nil && meta.RecoveryOnly
 }
 
 // frameProcKeyLocked picks the spawn profile a client frame routes to.
@@ -1080,16 +1062,14 @@ func (h *Hub) prepareClientRequestLocked(
 		case "session/load":
 			s.loadActive = true
 			s.loaders[c]++
-			cr.recoveryOnly = recoveryOnlyLoad(head)
 			cr.loadTimer = time.AfterFunc(loadWatchdogTTL, func() {
 				h.loadWatchdog(internal, cr)
 			})
-			// Re-loads and explicit recovery loads are transactional while
-			// their replay streams. Normal re-loads commit the optimistic fresh
-			// epoch on success; failures and recoveryOnly loads roll back here.
+			// Re-loads are transactional while their replay streams: success
+			// commits the optimistic fresh epoch, failure rolls it back here.
 			// A first load of an empty journal needs no transaction and must not
 			// claim a reset when it succeeds.
-			if len(s.journal) > 0 || cr.recoveryOnly {
+			if len(s.journal) > 0 {
 				s.loadSnapshot = &journalSnapshot{
 					journal:    append([]journalEntry(nil), s.journal...),
 					jBytes:     s.jBytes,
@@ -1097,8 +1077,6 @@ func (h *Hub) prepareClientRequestLocked(
 					epoch:      s.epoch,
 					epochStart: s.epochStart,
 				}
-			}
-			if len(s.journal) > 0 && !cr.recoveryOnly {
 				// Re-load of an already-journaled session: devin's replay
 				// IS the same history — appending it would double every
 				// transcript. Optimistically clear the journal so the replay
@@ -1439,11 +1417,19 @@ func (h *Hub) devinResponse(p *devinProc, line []byte, head rpcHead) {
 			// Failed loads roll the optimistic epoch back before the resync
 			// marker and this response are journaled: old history stays exactly
 			// attachable. A successful reset commits; only then reset:true is
-			// emitted (T2.4). recoveryOnly loads deliberately take the rollback
-			// path even on success: the requester still receives the complete
-			// replay, but the canonical journal epoch is not reset again.
-			h.finishSessionLoadLocked(cr.session, !failed && !cr.recoveryOnly, cr.client)
+			// emitted (T2.4).
+			h.finishSessionLoadLocked(cr.session, !failed, cr.client)
 			pumpLoad = cr.session
+			if !failed {
+				// The loader is now subscribed with a rebuilt transcript:
+				// re-deliver still-open agent requests so permission/
+				// elicitation cards survive the reload. Same id-keyed
+				// re-delivery contract as attach (no _seq); the client
+				// dedupes copies it already shows.
+				for _, ar := range s.pending {
+					h.deliverLocked(cr.client, ar.frame)
+				}
+			}
 		}
 	case "session/delete":
 		if !failed {
@@ -1933,8 +1919,7 @@ func (h *Hub) devingoMethod(c *Client, data []byte, head rpcHead) {
 				// W8.3: session/new|load accept _meta devingo/agentType +
 				// devingo/refusalFallback — a per-profile `devin acp` proc
 				// is spawned for them.
-				"agentTypes":   true,
-				"recoveryLoad": true,
+				"agentTypes": true,
 			},
 		})
 		h.deliver(c, resultFrameRaw(head.ID, res))
@@ -2084,10 +2069,19 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 	if len(visibleJournal) > 0 {
 		visibleEarliest = visibleJournal[0].seq
 	}
+	// A needLoad cursor predating the current epoch's start means the fresh
+	// epoch itself no longer fits the ring: the reset replacement the client
+	// needs is unservable too, so the needLoad carries the same reset signal
+	// a servable replacement would. epochStart 1 is the first epoch — plain
+	// truncation there is ordinary session/load territory, not a reset.
+	epochResetUnservable := visibleEpochStart > 1 && afterSeq < visibleEpochStart
 	if visibleEarliest > floor || afterSeq >= visibleNextSeq {
 		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": visibleNextSeq - 1,
 			"running": s.running > 0,
+		}
+		if epochResetUnservable {
+			res["reset"] = true
 		}
 		if s.running > 0 {
 			res["turnStartedAt"] = s.turnStartedAt
@@ -2106,6 +2100,9 @@ func (h *Hub) attach(c *Client, id json.RawMessage, sid string, afterSeq uint64,
 		res := map[string]any{
 			"sessionId": sid, "needLoad": true, "lastSeq": visibleNextSeq - 1,
 			"running": s.running > 0,
+		}
+		if epochResetUnservable {
+			res["reset"] = true
 		}
 		if s.running > 0 {
 			res["turnStartedAt"] = s.turnStartedAt
