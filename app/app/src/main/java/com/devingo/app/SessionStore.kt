@@ -395,6 +395,14 @@ class SessionStore(
     private var preLoadUserIds: List<Long> = emptyList()
     /** True when a reset-attach staged replacement must remap timings as it commits. */
     private var remapTimingsOnCommit = false
+    /**
+     * True while the staged copy is a whole-history replacement (session/load
+     * or reset-aware attach), false for an incremental attach copy. Remains
+     * true after `endReplay` until the backlog commits, so control frames in
+     * that backlog can tell which replay shape they belong to.
+     */
+    @Volatile var stagedIsReplacement: Boolean = false
+        private set
 
     // Row-model builder state — only ever touched on the Default dispatcher.
     private var modelMsgs: List<ChatItem> = emptyList()
@@ -642,6 +650,7 @@ class SessionStore(
         remapTimingsOnCommit = false
         staged = null
         stagedUntilSeq = 0
+        stagedIsReplacement = false
         stagedJob?.cancel()
         stagedJob = null
         _messages.value = s
@@ -690,6 +699,21 @@ class SessionStore(
 
     /** The store is subscribed and its replay boundary is known. */
     fun markAttached(result: AttachResult) {
+        if (result.reset) {
+            // The attach began as an ordinary incremental re-read, but the
+            // bridge is serving a post-reset replacement backlog. Convert the
+            // stage before any backlog frame is allowed to commit: the old
+            // transcript copy is discarded and the fresh epoch must replace it.
+            // attachDefer is still true here, so journaled frames that beat the
+            // attach continuation are parked in deferredLive rather than already
+            // applied; drainDeferred re-routes them after endReplay.
+            markResetReplayPending()
+            if (!stagedIsReplacement) {
+                replayBaseSeq = 0
+                prepareFreshReplayStage()
+                remapTimingsOnCommit = true
+            }
+        }
         attached = true
         liveSeqFloor = maxOf(liveSeqFloor, result.lastSeq)
         // noteSeq BEFORE stagedUntilSeq is set — a result at the cursor
@@ -798,6 +822,7 @@ class SessionStore(
         } else {
             remapTimingsOnCommit = false
             staged = currentMessages.toMutableList()
+            stagedIsReplacement = false
         }
         backlogEchoSeqs.clear()
     }
@@ -814,6 +839,7 @@ class SessionStore(
             stagedUntilSeq = 0
             attachBacklogEndSeq = 0
             remapTimingsOnCommit = false
+            stagedIsReplacement = false
             stagedJob?.cancel()
             seqCursor.set(replayRewindSeq)
             backlogEchoSeqs.clear()
@@ -902,6 +928,7 @@ class SessionStore(
         _numLiveSubagents.value = -1
         preLoadUserIds = currentMessages.filter { it.kind == Kind.User }.map { it.id }
         staged = mutableListOf()
+        stagedIsReplacement = true
     }
 
     fun beginLoad() {
@@ -993,6 +1020,16 @@ class SessionStore(
      *  frame is by definition unjournaled, so it can't BE backlog: it is
      *  live even when it lands inside a replay window. */
     fun isLive(seq: Long): Boolean = seq == 0L || (!replaying && seq > liveSeqFloor)
+
+    /**
+     * A reset marker discovered in NON-live backlog still represents a missed
+     * epoch replacement when that backlog itself is incremental. Replacement
+     * replays (session/load or reset attach) suppress it — reacting there
+     * would schedule the same recovery recursively — and an already-pending
+     * reset needs no duplicate trigger.
+     */
+    fun needsResetReattachForBacklog(seq: Long): Boolean =
+        seq > 0 && !isLive(seq) && !resetReplayPending && !stagedIsReplacement
 
     /**
      * A journaled frame [seq] skipped ahead of the cursor while live — the
@@ -1331,6 +1368,7 @@ class SessionStore(
         stagedUntilSeq = 0
         attachBacklogEndSeq = 0
         remapTimingsOnCommit = false
+        stagedIsReplacement = false
         backlogEchoSeqs.clear()
         stagedJob?.cancel()
         failInflightTools()

@@ -186,4 +186,86 @@ class Replay_BTest {
             assertFalse(store.resetReplayPending)
             assertEquals(listOf("fresh"), store.messages.value.map { it.text })
         }
+
+    @Test
+    fun `reset attach result converts incremental replay stage to replacement`() =
+        sessionStoreHarnessTest {
+            fun route(ev: InboundEvent, fromDrain: Boolean = false) {
+                if (!fromDrain && store.consumeBacklogEcho(ev)) return
+                if (store.deferIfReplaying(ev)) return
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                store.onEvent(ev.event, ev.seq)
+            }
+
+            store.append(Kind.User, "old user")
+            store.append(Kind.Agent, "old agent")
+            store.noteSeq(5)
+
+            // A reconnect started as an ordinary incremental attach. The first
+            // backlog frame landing while the RPC is in flight must still defer;
+            // conversion below must not drop that deferred copy.
+            store.beginReplay(replayFromSeq = 5, replaceTranscript = false)
+            val deferred = InboundEvent(store.sessionId, 6, AcpEvent.UserChunk("fresh user"))
+            assertTrue(store.deferIfReplaying(deferred))
+
+            store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 7, reset = true))
+            store.endReplay()
+
+            assertTrue(store.resetReplayPending)
+            assertTrue(store.stagedIsReplacement)
+            store.drainDeferred().forEach { route(it, fromDrain = true) }
+            route(InboundEvent(store.sessionId, 7, AcpEvent.AgentChunk("fresh agent")))
+            advanceTimeBy(121)
+            advanceUntilIdle()
+
+            val texts = store.messages.value.map { it.text }
+            assertFalse(store.resetReplayPending)
+            assertFalse(store.stagedIsReplacement)
+            assertFalse(texts.any { it == "old user" || it == "old agent" })
+            assertEquals(1, texts.count { it == "fresh user" })
+            assertEquals(1, texts.count { it == "fresh agent" })
+        }
+
+    @Test
+    fun `backlog reset marker requests replacement once but not inside replacement replay`() =
+        sessionStoreHarnessTest {
+            var resetReattaches = 0
+            fun routeBacklogControl(ev: InboundEvent) {
+                // Same ordering as ConnectionManager.route: classify the
+                // backlog marker before noteSeq can synchronously commit the
+                // replacement stage it terminates.
+                val needsReplacement = (ev.event as? AcpEvent.SessionResync)
+                    ?.takeIf { it.reset && store.needsResetReattachForBacklog(ev.seq) } != null
+                if (ev.seq > 0) store.noteSeq(ev.seq)
+                if (needsReplacement) {
+                    resetReattaches++
+                    store.markResetReplayPending()
+                }
+            }
+
+            store.noteSeq(5)
+            store.beginReplay(replayFromSeq = 5, replaceTranscript = false)
+            store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 7))
+            store.endReplay()
+
+            // The marker was missed while offline and is now discovered inside
+            // an incremental backlog: exactly one replacement recovery starts.
+            routeBacklogControl(InboundEvent(
+                store.sessionId, 6, AcpEvent.SessionResync(reset = true, epoch = 2),
+            ))
+            routeBacklogControl(InboundEvent(
+                store.sessionId, 7, AcpEvent.SessionResync(reset = true, epoch = 2),
+            ))
+            assertEquals(1, resetReattaches)
+
+            // Inside the replacement re-read itself the same journaled marker is
+            // history of the recovery, not a reason to schedule another one.
+            store.beginReplay(replayFromSeq = 0, replaceTranscript = true)
+            store.markAttached(AttachResult(sessionId = store.sessionId, lastSeq = 9, reset = true))
+            store.endReplay()
+            routeBacklogControl(InboundEvent(
+                store.sessionId, 9, AcpEvent.SessionResync(reset = true, epoch = 2),
+            ))
+            assertEquals(1, resetReattaches)
+        }
 }

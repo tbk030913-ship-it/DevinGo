@@ -318,6 +318,12 @@ data class AttachResult(
     val pendingPermission: Boolean = false,
     /** The session's last `session/new`/`session/load` result, when cached. */
     val session: SessionNewResult? = null,
+    /**
+     * The served backlog crosses a journal-epoch reset boundary and therefore
+     * replaces the transcript rather than extending it. Optional on the wire:
+     * old bridges omit it, and old clients ignore it.
+     */
+    val reset: Boolean = false,
 )
 
 @Serializable

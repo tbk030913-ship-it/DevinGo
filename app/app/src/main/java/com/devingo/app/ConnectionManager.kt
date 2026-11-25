@@ -60,6 +60,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,6 +83,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 /**
@@ -324,6 +326,7 @@ class ConnectionManager private constructor(private val app: Application) {
     private val stores = java.util.concurrent.ConcurrentHashMap<String, SessionStore>()
     private val storeWatchJobs = mutableMapOf<String, Job>()
     private val reattachJobs = mutableMapOf<String, Job>()
+    private val resetReattachJobs = mutableMapOf<String, Job>()
     private val reloadJobs = mutableMapOf<String, Job>()
     /** `_seq`s seen before their store existed (session/new result frames). */
     private val seqStash = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -916,6 +919,7 @@ class ConnectionManager private constructor(private val app: Application) {
         val store = stores.remove(sessionId) ?: return
         storeWatchJobs.remove(sessionId)?.cancel()
         reattachJobs.remove(sessionId)?.cancel()
+        resetReattachJobs.remove(sessionId)?.cancel()
         reloadJobs.remove(sessionId)?.cancel()
         if (gone) {
             scope.launch { cache.remove(sessionId) }
@@ -970,6 +974,7 @@ class ConnectionManager private constructor(private val app: Application) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "reattach ${store.sessionId}: ${e.message}")
+                if (store.resetReplayPending && socketLive) reattachReset(store)
             }
         }
     }
@@ -984,20 +989,47 @@ class ConnectionManager private constructor(private val app: Application) {
     private fun reattachReset(store: SessionStore) {
         store.markResetReplayPending()
         if (!socketLive) return
+        if (resetReattachJobs[store.sessionId]?.isActive == true) return
+        // A plain incremental reattach is superseded by the replacement read.
         reattachJobs.remove(store.sessionId)?.cancel()
-        reattachJobs[store.sessionId] = scope.launch {
+        resetReattachJobs[store.sessionId] = scope.launch {
+            var backoff = RECONNECT_BASE_DELAY_MS
+            var failures = 0
             try {
-                attachStore(
-                    store,
-                    announce = false,
-                    replayFromSeq = 0,
-                    replaceTranscript = true,
-                    allowLoadFallback = false,
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "reset reattach ${store.sessionId}: ${e.message}")
+                while (socketLive && stores[store.sessionId] === store && store.resetReplayPending) {
+                    try {
+                        attachStore(
+                            store,
+                            announce = false,
+                            replayFromSeq = 0,
+                            replaceTranscript = true,
+                            allowLoadFallback = false,
+                        )
+                        // The replacement backlog commit owns clearing
+                        // resetReplayPending; the loop re-checks that durable
+                        // flag before any further attempt.
+                        return@launch
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!socketLive || stores[store.sessionId] !== store ||
+                            !store.resetReplayPending
+                        ) {
+                            return@launch
+                        }
+                        failures++
+                        val msg = "reset reattach ${store.sessionId} failed " +
+                            "(attempt $failures), retrying in ${backoff / 1000}s: ${e.message}"
+                        if (failures == 1) Log.w(TAG, msg) else Log.d(TAG, msg)
+                        delay(backoff)
+                        backoff = (backoff * 2).coerceAtMost(RECONNECT_MAX_DELAY_MS)
+                    }
+                }
+            } finally {
+                // A socket-drop cleanup cancels and clears this job while a
+                // reconnect may already have installed its replacement; only
+                // remove the map entry that still points at THIS coroutine.
+                resetReattachJobs.remove(store.sessionId, coroutineContext[Job])
             }
         }
     }
@@ -1390,6 +1422,10 @@ class ConnectionManager private constructor(private val app: Application) {
 
     private fun onSocketDropped(reason: String) {
         socketLive = false
+        // Reset retry sleeps must not survive into the reconnect: recovery is
+        // re-armed by reattachStores/attachRecovery on the fresh socket.
+        resetReattachJobs.values.forEach { it.cancel() }
+        resetReattachJobs.clear()
         if (intentionalDisconnect) return
         // e.g. "连接已断开 (1011): devin acp exited" — the wire close detail
         // is why the socket dropped, so it belongs on screen (B3).
@@ -1564,6 +1600,7 @@ class ConnectionManager private constructor(private val app: Application) {
                     Kind.System, "会话恢复失败: ${e.display()}",
                     transport = true,
                 )
+                if (store.resetReplayPending && socketLive) reattachReset(store)
             }
         }
     }
@@ -1741,13 +1778,25 @@ class ConnectionManager private constructor(private val app: Application) {
                 return
             }
         }
+        // Judge a backlog reset marker before noteSeq: when it is the final
+        // backlog frame, noteSeq may commit the replacement stage synchronously
+        // and erase the in-replay state that suppresses a recursive reattach.
+        val backlogResetNeedsReplacement = (ev.event as? AcpEvent.SessionResync)
+            ?.takeIf { it.reset && store.needsResetReattachForBacklog(ev.seq) } != null
         if (ev.seq > 0) store.noteSeq(ev.seq)
         when (val e = ev.event) {
-            // Only a LIVE resync marker re-attaches; a marker arriving via
-            // the replay itself just advanced the cursor — reacting to it
-            // would loop attaches forever.
-            is AcpEvent.SessionResync -> if (store.isLive(ev.seq)) {
-                if (e.reset) reattachReset(store) else reattach(store)
+            // A LIVE resync marker re-attaches immediately. A reset marker can
+            // also be discovered inside an incremental backlog after an offline
+            // epoch reset (older bridges carry no attach-result reset signal):
+            // upgrade that backlog recovery once to a replacement re-read. The
+            // pre-commit guard suppresses the same marker inside the replacement
+            // replay itself, or recovery would loop forever.
+            is AcpEvent.SessionResync -> {
+                if (store.isLive(ev.seq)) {
+                    if (e.reset) reattachReset(store) else reattach(store)
+                } else if (backlogResetNeedsReplacement) {
+                    reattachReset(store)
+                }
             }
             is AcpEvent.RevertHistoryRewound ->
                 if (store.isLive(ev.seq)) requestTranscriptReload(store)
