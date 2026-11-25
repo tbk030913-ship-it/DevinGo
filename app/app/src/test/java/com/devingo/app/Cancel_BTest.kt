@@ -1,6 +1,7 @@
 package com.devingo.app
 
 import com.devingo.app.acp.AcpEvent
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,5 +48,23 @@ class Cancel_BTest {
             assertFalse(store.ui.value.cancelling)
             assertTrue(store.ui.value.running)
             assertTrue(store.queuedPrompts.value.isEmpty())
+        }
+
+    @Test
+    fun `cancel watchdog reaps simultaneous prompt and steer jobs`() =
+        sessionStoreHarnessTest {
+            assertTrue(store.send("prompt"))
+            store.steer("steer")
+            assertEquals(2, client.promptCount)
+            assertTrue(store.ui.value.running)
+
+            store.cancelTurn()
+            advanceTimeBy(10_001)
+            advanceUntilIdle()
+
+            // Cancelling only the first job used to leave the steer request
+            // active, which kept running=true forever after the forced end.
+            assertFalse(store.ui.value.running)
+            assertFalse(store.ui.value.cancelling)
         }
 }

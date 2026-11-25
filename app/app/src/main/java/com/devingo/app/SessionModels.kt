@@ -163,8 +163,22 @@ data class ChatItem(
     val transport: Boolean = false,
 )
 
-/** One `diff` content item of a tool call: unified old/new file text. */
-data class ToolDiff(val path: String, val oldText: String?, val newText: String)
+/**
+ * One `diff` content item of a tool call: unified old/new file text.
+ * Line stats are derived data filled while the transcript model is built on
+ * a background dispatcher; freshly parsed/restored instances carry zeroes
+ * until that pass enriches them. They are constructor fields (C4) so UI and
+ * live-activity consumers never scan large file text on the main thread.
+ */
+data class ToolDiff(
+    val path: String,
+    val oldText: String?,
+    val newText: String,
+    val added: Int = 0,
+    val removed: Int = 0,
+    val oldLines: Int = 0,
+    val newLines: Int = 0,
+)
 
 /**
  * A file's merged change for the review sheet (N6.1): every tool diff of a

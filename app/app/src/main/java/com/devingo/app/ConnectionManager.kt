@@ -731,12 +731,26 @@ class ConnectionManager private constructor(private val app: Application) {
     }
 
     /** `_devingo/attach` → journal replay; `needLoad` falls back to session/load. */
-    private suspend fun attachStore(store: SessionStore, announce: Boolean) {
+    private suspend fun attachStore(
+        store: SessionStore,
+        announce: Boolean,
+        replayFromSeq: Long? = null,
+        replaceTranscript: Boolean = false,
+        allowLoadFallback: Boolean = true,
+    ) {
         store.attachMutex.withLock {
-            store.beginReplay()
+            val afterSeq = replayFromSeq ?: store.lastSeq
+            store.beginReplay(afterSeq, replaceTranscript)
             try {
-                val r = client.attach(store.sessionId, store.lastSeq, store.cwd)
+                val r = client.attach(store.sessionId, afterSeq, store.cwd)
                 if (r.needLoad) {
+                    // A reset-aware re-read must never trigger another
+                    // session/load: that would reset the bridge journal yet
+                    // again and manufacture the next epoch. Keep the old
+                    // transcript and report failure instead.
+                    if (!allowLoadFallback) {
+                        throw AcpException("bridge 无法回放重置后的会话历史")
+                    }
                     loadInto(store, r.running)
                 } else {
                     store.markAttached(r)
@@ -756,7 +770,7 @@ class ConnectionManager private constructor(private val app: Application) {
                 // in order; a failed attach drops them so a later attach
                 // can re-cover them from the journal instead of consuming
                 // them twice.
-                store.drainDeferred().forEach { route(it) }
+                store.drainDeferred().forEach { route(it, fromDrain = true) }
             }
         }
     }
@@ -927,7 +941,7 @@ class ConnectionManager private constructor(private val app: Application) {
         scope.launch { cache.save(leaving.cacheSnapshot(lastHost)) }
     }
 
-    /** Re-attach to repair a journal gap or a session_resync hint. */
+    /** Re-attach to repair a journal gap or a non-reset session_resync hint. */
     private fun reattach(store: SessionStore) {
         if (!socketLive) return // the reconnect loop re-attaches everything
         if (reattachJobs[store.sessionId]?.isActive == true) return
@@ -938,6 +952,31 @@ class ConnectionManager private constructor(private val app: Application) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "reattach ${store.sessionId}: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * A committed load reset supersedes the whole local transcript. Re-read
+     * the fresh journal epoch from afterSeq=0; never fall back to
+     * session/load here, which would reset the bridge journal yet again.
+     */
+    private fun reattachReset(store: SessionStore) {
+        if (!socketLive) return
+        reattachJobs.remove(store.sessionId)?.cancel()
+        reattachJobs[store.sessionId] = scope.launch {
+            try {
+                attachStore(
+                    store,
+                    announce = false,
+                    replayFromSeq = 0,
+                    replaceTranscript = true,
+                    allowLoadFallback = false,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "reset reattach ${store.sessionId}: ${e.message}")
             }
         }
     }
@@ -965,7 +1004,7 @@ class ConnectionManager private constructor(private val app: Application) {
                         Log.w(TAG, "transcript reload ${store.sessionId}: ${e.message}")
                     } finally {
                         store.endReplay()
-                        store.drainDeferred().forEach { route(it) }
+                        store.drainDeferred().forEach { route(it, fromDrain = true) }
                     }
                 }
             } finally {
@@ -1614,7 +1653,7 @@ class ConnectionManager private constructor(private val app: Application) {
 
     // ---- demux ---------------------------------------------------------------
 
-    private fun route(ev: InboundEvent) {
+    private fun route(ev: InboundEvent, fromDrain: Boolean = false) {
         if (ev.event is AcpEvent.Disconnected) {
             onSocketDropped(ev.event.reason)
             return
@@ -1651,6 +1690,9 @@ class ConnectionManager private constructor(private val app: Application) {
         // a deleted session can't be re-attached, so its tombstone must be
         // consumed now or the store would ghost forever.
         if (ev.event !is AcpEvent.SessionDeleted) {
+            // The backlog twin of a frame already routed from the attach
+            // deferral window is the same journal entry, not new traffic.
+            if (!fromDrain && store.consumeBacklogEcho(ev)) return
             // An `_devingo/attach` is in flight: a journaled frame landing
             // now may arrive AGAIN inside the attach backlog — park it and
             // let drainDeferred replay whatever the backlog didn't cover.
@@ -1672,7 +1714,9 @@ class ConnectionManager private constructor(private val app: Application) {
             // Only a LIVE resync marker re-attaches; a marker arriving via
             // the replay itself just advanced the cursor — reacting to it
             // would loop attaches forever.
-            is AcpEvent.SessionResync -> if (store.isLive(ev.seq)) reattach(store)
+            is AcpEvent.SessionResync -> if (store.isLive(ev.seq)) {
+                if (e.reset) reattachReset(store) else reattach(store)
+            }
             is AcpEvent.RevertHistoryRewound ->
                 if (store.isLive(ev.seq)) requestTranscriptReload(store)
             is AcpEvent.SessionDeleted -> dropStore(store.sessionId, gone = true)

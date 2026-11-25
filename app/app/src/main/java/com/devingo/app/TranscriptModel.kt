@@ -101,8 +101,33 @@ internal fun groupWorkEntries(work: List<ChatItem>): List<WorkEntry> {
     return out
 }
 
+/** Return [messages] with every tool diff carrying its cache-backed line stats. */
+private fun enrichDiffStats(messages: List<ChatItem>): List<ChatItem> =
+    messages.map { item ->
+        if (item.diffs.isEmpty()) {
+            item
+        } else {
+            item.copy(diffs = item.diffs.map { diff ->
+                val s = DiffStatsCache.stats(diff.oldText, diff.newText)
+                if (diff.added == s.added && diff.removed == s.removed &&
+                    diff.oldLines == s.oldLines && diff.newLines == s.newLines
+                ) {
+                    diff
+                } else {
+                    diff.copy(
+                        added = s.added,
+                        removed = s.removed,
+                        oldLines = s.oldLines,
+                        newLines = s.newLines,
+                    )
+                }
+            })
+        }
+    }
+
 /** Pure O(n) turn split at every Kind.User boundary. */
 internal fun buildTurns(messages: List<ChatItem>): List<Turn> {
+    val enrichedMessages = enrichDiffStats(messages)
     val turns = mutableListOf<Turn>()
     var user: ChatItem? = null
     var body = mutableListOf<ChatItem>()
@@ -141,7 +166,7 @@ internal fun buildTurns(messages: List<ChatItem>): List<Turn> {
         }
         body = mutableListOf()
     }
-    for (m in messages) {
+    for (m in enrichedMessages) {
         if (m.kind == Kind.User) {
             flush()
             user = m
@@ -215,7 +240,8 @@ internal fun buildTranscriptModel(
      */
     subagentTurnIds: Set<Long> = emptySet(),
 ): TranscriptModel {
-    val turns = buildTurns(messages)
+    val modelMessages = enrichDiffStats(messages)
+    val turns = buildTurns(modelMessages)
     // Orphan subagents park on the latest turn, same as Transcript's
     // subagentsByTurn fallback.
     val turnKeys = turns.mapTo(HashSet()) { it.key }
@@ -263,10 +289,10 @@ internal fun buildTranscriptModel(
     }
     return TranscriptModel(
         rows = rows,
-        itemById = messages.associateBy { it.id },
+        itemById = modelMessages.associateBy { it.id },
         turnByKey = turns.associateBy { it.key },
-        lastItemId = messages.lastOrNull()?.id,
-        lastUserId = messages.lastOrNull { it.kind == Kind.User }?.id,
+        lastItemId = modelMessages.lastOrNull()?.id,
+        lastUserId = modelMessages.lastOrNull { it.kind == Kind.User }?.id,
         runningDetail = run {
             // T4.1: only the LAST turn speaks — an in_progress tool orphaned
             // in an earlier (interrupted) turn must not pin the label, and a
@@ -383,14 +409,6 @@ internal object DiffStatsCache {
         return ToolDiffStats(added, removed, oldLines.size, newLines.size)
     }
 }
-
-/**
- * This diff's precomputed line stats (contract C4's `added`/`removed`/
- * `oldLines` — [ToolDiff] itself lives outside the transcript module, so
- * the fields ride the content-keyed cache instead). Warm entries are
- * guaranteed for any diff that passed through [buildTurns].
- */
-internal fun ToolDiff.lineStats(): ToolDiffStats = DiffStatsCache.stats(oldText, newText)
 
 /** Merge diffs by path: first reported oldText, latest newText per path,
  *  in first-appearance order. */

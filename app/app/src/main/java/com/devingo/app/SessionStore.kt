@@ -393,6 +393,8 @@ class SessionStore(
     @Volatile private var stagedJob: Job? = null
     /** User-item ids of the pre-load transcript — the finishLoad timing remap. */
     private var preLoadUserIds: List<Long> = emptyList()
+    /** True when a reset-attach staged replacement must remap timings as it commits. */
+    private var remapTimingsOnCommit = false
 
     // Row-model builder state — only ever touched on the Default dispatcher.
     private var modelMsgs: List<ChatItem> = emptyList()
@@ -405,7 +407,7 @@ class SessionStore(
     private var promptJob: Job? = null
     private var steerJob: Job? = null
     private var cancelWatch: Job? = null
-    private var watchedJob: Job? = null
+    private var watchedJobs: Set<Job> = emptySet()
     /** A remote client's turn observed streaming (no local promptJob). */
     private var remoteTurn = false
     /**
@@ -635,6 +637,8 @@ class SessionStore(
     /** Swap the staged transcript in atomically; no-op outside staging. */
     private fun commitStaged() {
         val s = staged ?: return
+        if (remapTimingsOnCommit) remapLoadTimings()
+        remapTimingsOnCommit = false
         staged = null
         stagedUntilSeq = 0
         stagedJob?.cancel()
@@ -702,6 +706,7 @@ class SessionStore(
         // staged copy until the cursor's frames have all landed (or the
         // watchdog commits what arrived). No backlog → commit right away.
         stagedUntilSeq = result.lastSeq
+        attachBacklogEndSeq = result.lastSeq
         if (replayBaseSeq >= result.lastSeq) commitStaged() else armStagedWatchdog()
     }
 
@@ -711,9 +716,11 @@ class SessionStore(
         openTurnGate() // brand-new session — no end has happened yet
     }
 
-    /** Cursor at replay start — a failed attach rewinds here so a retry
-     *  re-covers frames the aborted replay only partially delivered. */
+    /** First seq this attach replay is expected to cover (0 for a reset re-read). */
     private var replayBaseSeq = 0L
+
+    /** Cursor captured before the attach attempt — failures/disconnects rewind here. */
+    private var replayRewindSeq = 0L
 
     /**
      * True only while an `_devingo/attach` call is in flight — NOT during
@@ -723,26 +730,54 @@ class SessionStore(
      * inside the backlog — such frames park in [deferredLive] until the
      * attach resolves instead of being consumed twice.
      */
+    /** Identifies one routed event copy; distinct events may share a seq. */
+    private data class DeferredCopyKey(val seq: Long, val event: AcpEvent)
+
     @Volatile private var attachDefer = false
     private val deferredLive = ArrayDeque<InboundEvent>()
+    /**
+     * Seq copies already routed once from the attach deferral window whose
+     * backlog twin may still arrive after the drain. Seq is monotonic within
+     * a journal epoch, and the set clears on every new attach/disconnect, so
+     * these entries cannot suppress a different future frame.
+     */
+    private val backlogEchoSeqs = HashSet<DeferredCopyKey>()
+    /** High-water seq of the attach backlog being covered; 0 outside attach. */
+    private var attachBacklogEndSeq = 0L
 
     /**
      * An attach replay is streaming in: suppress live-turn inference and
      * user-message timing bookkeeping for its duration. `attached` clears so
      * a seq jump *inside* the replay can't trigger a re-attach loop.
      */
-    fun beginReplay() {
+    /**
+     * Start an attach replay. [replayFromSeq] is the cursor sent to the hub;
+     * a committed epoch reset passes 0 and [replaceTranscript] so the full
+     * fresh epoch replaces the old transcript instead of appending to it.
+     */
+    fun beginReplay(
+        replayFromSeq: Long = lastSeq,
+        replaceTranscript: Boolean = false,
+    ) {
         replaying = true
         attachDefer = true
         attached = false
-        replayBaseSeq = lastSeq
+        replayBaseSeq = replayFromSeq
+        replayRewindSeq = lastSeq
         turnSignalSinceAttach = false
         // Replay appends into a staged copy of the visible transcript; the
         // UI swaps to it atomically when the backlog finishes instead of
-        // scrolling item by item.
+        // scrolling item by item. A reset re-read stages a replacement copy.
         stagedJob?.cancel()
         stagedUntilSeq = 0
-        staged = currentMessages.toMutableList()
+        if (replaceTranscript) {
+            prepareFreshReplayStage()
+            remapTimingsOnCommit = true
+        } else {
+            remapTimingsOnCommit = false
+            staged = currentMessages.toMutableList()
+        }
+        backlogEchoSeqs.clear()
     }
 
     fun endReplay() {
@@ -755,8 +790,11 @@ class SessionStore(
         if (!attached) {
             staged = null
             stagedUntilSeq = 0
+            attachBacklogEndSeq = 0
+            remapTimingsOnCommit = false
             stagedJob?.cancel()
-            seqCursor.set(replayBaseSeq)
+            seqCursor.set(replayRewindSeq)
+            backlogEchoSeqs.clear()
         }
     }
 
@@ -785,16 +823,39 @@ class SessionStore(
         val out = if (attached) {
             // Everything past the replay base must survive once — including
             // backlog frames that reached the socket before the attach
-            // continuation resumed. Dedupe by seq because the same entry can
-            // legitimately arrive both as live traffic and in the backlog.
-            val seen = HashSet<Long>()
-            deferredLive.filter { it.seq > replayBaseSeq && seen.add(it.seq) }
+            // continuation resumed. Dedupe identical event copies because the
+            // same entry can legitimately arrive both as live traffic and in
+            // the backlog; distinct events sharing a seq must both survive.
+            val seen = HashSet<DeferredCopyKey>()
+            deferredLive.filter {
+                it.seq > replayBaseSeq && seen.add(DeferredCopyKey(it.seq, it.event))
+            }
         } else {
             emptyList()
+        }
+        if (attached) {
+            // A deferred copy at/below the backlog high-water may be the LIVE
+            // twin of an entry whose backlog copy has not drained off the
+            // socket yet. Remember it across the drain; the later twin is a
+            // byte-for-byte replay of the same journal entry, not new traffic.
+            out.forEach {
+                if (it.seq in (replayBaseSeq + 1)..attachBacklogEndSeq) {
+                    backlogEchoSeqs.add(DeferredCopyKey(it.seq, it.event))
+                }
+            }
+        } else {
+            backlogEchoSeqs.clear()
         }
         deferredLive.clear()
         return out
     }
+
+    /**
+     * Drop the post-drain backlog twin of a deferred frame already routed.
+     * Consumes the tombstone so one live copy suppresses exactly one echo.
+     */
+    fun consumeBacklogEcho(ev: InboundEvent): Boolean =
+        ev.seq > 0 && backlogEchoSeqs.remove(DeferredCopyKey(ev.seq, ev.event))
 
     /**
      * `session/load` replays the WHOLE history into a fresh staged list —
@@ -802,15 +863,28 @@ class SessionStore(
      * [finishLoad] swaps it atomically. Pre-load user ids are captured for
      * the turn-timing remap.
      */
-    fun beginLoad() {
-        replaying = true
-        attachDefer = false
+    /**
+     * Reset streaming/subagent/transcript staging state for a whole-history
+     * replay. Shared by session/load and reset-aware attach re-reads.
+     */
+    private fun prepareFreshReplayStage() {
         flushJob?.cancel()
         flushJob = null
         streamBuf.setLength(0)
         streamKind = null
         streamingId = null
         planItemId = null
+        // The whole-history replay re-delivers every subagent tool call —
+        // start the list fresh so it rebuilds against the new transcript.
+        _subagents.value = emptyList()
+        _numLiveSubagents.value = -1
+        preLoadUserIds = currentMessages.filter { it.kind == Kind.User }.map { it.id }
+        staged = mutableListOf()
+    }
+
+    fun beginLoad() {
+        replaying = true
+        attachDefer = false
         // needLoad means the hub can't serve our cursor — a truncated
         // ring, or a journal that restarted wholesale behind our back
         // (idle eviction + lazy re-create, or a bridge restart: seqs go
@@ -822,13 +896,11 @@ class SessionStore(
             seqCursor.set(0)
             consumedSeqs.clear()
         }
+        replayBaseSeq = 0
+        replayRewindSeq = 0
         liveSeqFloor = 0
-        // The load replay re-delivers every subagent tool call — start the
-        // list fresh so it rebuilds against the new transcript's turn ids.
-        _subagents.value = emptyList()
-        _numLiveSubagents.value = -1
-        preLoadUserIds = currentMessages.filter { it.kind == Kind.User }.map { it.id }
-        staged = mutableListOf()
+        remapTimingsOnCommit = false
+        prepareFreshReplayStage()
         turnSignalSinceAttach = false
     }
 
@@ -1227,11 +1299,14 @@ class SessionStore(
         // reached the staged copy: rewind so the reconnect attach re-covers
         // them, and discard the staged copy (the same rewind re-covers it).
         if (replaying || staged != null) {
-            seqCursor.set(replayBaseSeq)
+            seqCursor.set(replayRewindSeq)
             replaying = false
         }
         staged = null
         stagedUntilSeq = 0
+        attachBacklogEndSeq = 0
+        remapTimingsOnCommit = false
+        backlogEchoSeqs.clear()
         stagedJob?.cancel()
         failInflightTools()
         refreshRunning()
@@ -2348,21 +2423,27 @@ class SessionStore(
         // jobs need the same protection — they don't ride promptJob.
         // Idempotent — composer, capsule and elicitation stops all land
         // here; a second tap while one watchdog is armed must not arm a twin.
-        val job = promptJob ?: steerJob ?: run {
+        val jobs = listOfNotNull(promptJob, steerJob).distinct()
+        if (jobs.isEmpty()) {
             _ui.update { it.copy(cancelling = false) }
             return
         }
-        if (cancelWatch?.isActive == true && watchedJob === job) return
-        watchedJob = job
+        if (cancelWatch?.isActive == true && watchedJobs == jobs.toSet()) return
+        watchedJobs = jobs.toSet()
         cancelWatch = scope.launch {
             delay(CANCEL_WATCHDOG_MS)
-            val stillCurrent = promptJob === job || steerJob === job
-            if (stillCurrent && job.isActive) {
+            // A steer does not cancel the original prompt request — both can
+            // still be awaiting devin. Force-ending the round must reap every
+            // job captured for it, or the surviving one keeps running=true.
+            val stuck = jobs.filter { job ->
+                job.isActive && (promptJob === job || steerJob === job)
+            }
+            if (stuck.isNotEmpty()) {
                 forcedEnd = true
                 remoteTurn = false
                 hubTurnRunning = false
                 _ui.update { it.copy(cancelling = false) }
-                job.cancel()
+                stuck.forEach { it.cancel() }
                 append(Kind.System, "已强制结束本轮，等待 Devin 确认")
             }
         }

@@ -1,12 +1,18 @@
 package com.devingo.app
 
 import com.devingo.app.acp.AcpClient
+import com.devingo.app.acp.AcpEvent
 import com.devingo.app.acp.AcpException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.WebSocket
 import okio.ByteString
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -15,18 +21,24 @@ import org.junit.Test
 class AcpClient_BTest {
 
     private class FakeWebSocket : WebSocket {
+        val sent = mutableListOf<String>()
         override fun request(): okhttp3.Request = okhttp3.Request.Builder().url("http://localhost/").build()
         override fun queueSize(): Long = 0
-        override fun send(text: String): Boolean = true
+        override fun send(text: String): Boolean {
+            sent += text
+            return true
+        }
         override fun send(bytes: ByteString): Boolean = true
         override fun close(code: Int, reason: String?): Boolean = true
         override fun cancel() = Unit
     }
 
-    private fun installSocket(client: AcpClient) {
+    private fun installSocket(client: AcpClient): FakeWebSocket {
+        val socket = FakeWebSocket()
         val field = AcpClient::class.java.getDeclaredField("ws")
         field.isAccessible = true
-        field.set(client, FakeWebSocket())
+        field.set(client, socket)
+        return socket
     }
 
     @Test
@@ -59,6 +71,63 @@ class AcpClient_BTest {
             client.dispatch(unknown(3))
 
             assertEquals(listOf("s" to 2L, "s" to 3L), seeded)
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `session resync reset field is optional and parsed`() = runTest {
+        val client = AcpClient()
+        val events = mutableListOf<com.devingo.app.acp.InboundEvent>()
+        val collect = launch {
+            client.events.take(2).collect { events += it }
+        }
+        try {
+            client.dispatch("""
+                {"jsonrpc":"2.0","method":"_devingo/session_resync","_seq":1,
+                 "params":{"sessionId":"s","epoch":2}}
+            """.trimIndent())
+            client.dispatch("""
+                {"jsonrpc":"2.0","method":"_devingo/session_resync","_seq":2,
+                 "params":{"sessionId":"s","epoch":3,"reset":true}}
+            """.trimIndent())
+            collect.join()
+
+            assertEquals(AcpEvent.SessionResync(reset = false, epoch = 2), events[0].event)
+            assertEquals(AcpEvent.SessionResync(reset = true, epoch = 3), events[1].event)
+        } finally {
+            collect.cancel()
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun `late response to timed out session request still accounts for seq`() = runTest {
+        val client = AcpClient()
+        installSocket(client)
+        val seeded = mutableListOf<Pair<String, Long>>()
+        client.seqTracker = { sid, seq -> seeded += sid to seq }
+        try {
+            try {
+                client.request(
+                    "session/set_mode",
+                    buildJsonObject { put("sessionId", "s") },
+                    timeoutMs = 10,
+                )
+                fail("expected timeout")
+            } catch (e: AcpException) {
+                assertTrue(e.message!!.contains("请求超时"))
+            }
+
+            // The eventual answer carries no result.sessionId — exactly the
+            // response shape that used to fall out of sequence accounting.
+            client.dispatch("""{"jsonrpc":"2.0","id":1,"result":{},"_seq":7}""")
+            client.dispatch("""{"jsonrpc":"2.0","id":1,"result":{},"_seq":7}""")
+
+            // The tombstone is one-shot: a retransmitted late response cannot
+            // consume the same journal sequence twice.
+            assertEquals(listOf("s" to 7L), seeded)
         } finally {
             client.shutdown()
         }

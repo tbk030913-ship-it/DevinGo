@@ -79,7 +79,6 @@ import com.devingo.app.Kind
 import com.devingo.app.ToolDiff
 import com.devingo.app.WorkEntry
 import com.devingo.app.isActiveTool
-import com.devingo.app.lineStats
 import com.devingo.app.ui.theme.DevinGoColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -856,12 +855,11 @@ internal fun DiffCard(
     onReview: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    // T3.2: stats are precomputed off the main thread (DiffStatsCache, warmed
-    // in buildTurns) — the card reads fields, never scans lines here.
-    val stats = diff.lineStats()
-    val tooLarge = stats.oldLines + stats.newLines > DIFF_MAX_BODY_LINES
-    val added = stats.added
-    val removed = stats.removed
+    // C4/T3.2: stats were filled while the transcript model was built off
+    // the main thread — the card reads fields, never scans lines here.
+    val tooLarge = diff.oldLines + diff.newLines > DIFF_MAX_BODY_LINES
+    val added = diff.added
+    val removed = diff.removed
     val basename = diff.path.replace('\\', '/').substringAfterLast('/')
         .ifBlank { diff.path }
 
@@ -958,7 +956,7 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
     if (all == null) {
         // Line-count placeholder while the LCS runs off the main thread.
         Text(
-            "差异计算中 · ${diff.lineStats().newLines} 行",
+            "差异计算中 · ${diff.newLines} 行",
             style = MaterialTheme.typography.labelMedium,
             color = cs.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),

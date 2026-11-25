@@ -41,6 +41,24 @@ class TranscriptPerfCTest {
         assertEquals(0, stats.removed)
     }
 
+    @Test
+    fun `buildTurns enriches ToolDiff line stat fields`() {
+        val turns = buildTurns(
+            listOf(
+                ChatItem(1, Kind.User, "go"),
+                ChatItem(
+                    2, Kind.Tool, "edit",
+                    diffs = listOf(ToolDiff("f.kt", "a\nb\nc", "a\nx\nc")),
+                ),
+            ),
+        )
+        val diff = turns.single().work.single().diffs.single()
+        assertEquals(1, diff.added)
+        assertEquals(1, diff.removed)
+        assertEquals(3, diff.oldLines)
+        assertEquals(3, diff.newLines)
+    }
+
     // ---- T3.2/T3.3: the cache actually caches ------------------------------
 
     @Test

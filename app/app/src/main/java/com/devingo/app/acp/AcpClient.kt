@@ -122,8 +122,14 @@ interface AcpEvent {
     /**
      * Gateway marker `_devingo/session_resync`: another client's `session/load`
      * withheld live events from this subscriber — re-attach with lastSeq.
+     * [reset] marks a committed journal-epoch reset: the client must re-read
+     * the fresh epoch from afterSeq=0 and replace its transcript. Optional on
+     * the wire; old bridges omit it and keep the incremental behavior.
      */
-    data object SessionResync : AcpEvent
+    data class SessionResync(
+        val reset: Boolean = false,
+        val epoch: Long? = null,
+    ) : AcpEvent
     /** Gateway marker `_devingo/session_deleted` — the session is gone. */
     data object SessionDeleted : AcpEvent
     /**
@@ -281,6 +287,13 @@ open class AcpClient(
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, PendingCall>()
     /**
+     * Timed-out request id → its session, solely so a late journaled response
+     * can still account for its `_seq`. Bounded in count and lifetime: the
+     * response normally trails the timeout by seconds, and entries never
+     * resurrect the completed call itself.
+     */
+    private val timedOutCalls = ConcurrentHashMap<Int, TimedOutCall>()
+    /**
      * Set when [emit] runs inside [dispatch] on the same reader thread —
      * tells dispatch whether a journaled frame surfaced any event at all.
      */
@@ -291,6 +304,12 @@ open class AcpClient(
         val deferred: CompletableDeferred<JsonObject>,
         /** `params.sessionId`, when the request is session-scoped. */
         val sessionId: String?,
+    )
+
+    /** Seq-accounting tombstone for a session-scoped request that timed out. */
+    private class TimedOutCall(
+        val sessionId: String,
+        val expiresAtMs: Long,
     )
 
     /**
@@ -1036,6 +1055,10 @@ open class AcpClient(
                 deferred.await()
             }
         } catch (e: TimeoutCancellationException) {
+            // Plant the tombstone before releasing the pending entry: the
+            // reader thread can otherwise deliver the late response in the
+            // gap and lose the seq this response consumed.
+            if (sid != null) rememberTimedOutCall(id, sid)
             pending.remove(id)
             deferred.cancel()
             throw AcpException("请求超时（${timeoutMs / 1000}s）：$method")
@@ -1044,6 +1067,23 @@ open class AcpClient(
             deferred.cancel()
             throw e
         }
+    }
+
+    private fun rememberTimedOutCall(id: Int, sessionId: String) {
+        val now = System.currentTimeMillis()
+        timedOutCalls.entries.removeIf { it.value.expiresAtMs <= now }
+        if (timedOutCalls.size >= TIMED_OUT_CALL_CAP) {
+            timedOutCalls.entries.minByOrNull { it.value.expiresAtMs }?.let {
+                timedOutCalls.remove(it.key, it.value)
+            }
+        }
+        timedOutCalls[id] = TimedOutCall(sessionId, now + TIMED_OUT_CALL_TTL_MS)
+    }
+
+    /** Claim [id]'s timeout tombstone when still fresh; null otherwise. */
+    private fun claimTimedOutCall(id: Int): TimedOutCall? {
+        val tombstone = timedOutCalls.remove(id) ?: return null
+        return tombstone.takeIf { it.expiresAtMs > System.currentTimeMillis() }
     }
 
     /** The `_seq` the gateway splices into journaled frames, else null. */
@@ -1139,9 +1179,20 @@ open class AcpClient(
 
     private fun handleResponse(id: JsonElement, obj: JsonObject) {
         val intId = (id as? JsonPrimitive)?.textOrNull?.toIntOrNull() ?: return
-        val call = pending.remove(intId) ?: return
+        val call = pending.remove(intId)
         // Journaled responses carry _seq; keep the session's cursor current.
         val seq = obj.seq()
+        if (call == null) {
+            // A session-scoped request that already timed out still consumed
+            // journal sequence when the bridge eventually answered it. The
+            // requester is gone — only the cursor accounting survives.
+            val tombstone = claimTimedOutCall(intId)
+            if (tombstone != null && seq != null) {
+                trackSeq(tombstone.sessionId, seq)
+            }
+            return
+        }
+        timedOutCalls.remove(intId)
         if (call.sessionId != null && seq != null) {
             trackSeq(call.sessionId, seq)
         }
@@ -1210,7 +1261,13 @@ open class AcpClient(
             AcpMethods.SESSION_UPDATE -> handleSessionUpdate(p, sessionId, seq)
             // Gateway-private markers (journaled, so they carry _seq).
             "_devingo/session_resync" ->
-                emit(sessionId, seq, AcpEvent.SessionResync)
+                emit(
+                    sessionId, seq,
+                    AcpEvent.SessionResync(
+                        reset = (p["reset"] as? JsonPrimitive)?.booleanOrNull == true,
+                        epoch = (p["epoch"] as? JsonPrimitive)?.longOrNull,
+                    ),
+                )
             "_devingo/session_deleted" ->
                 emit(sessionId, seq, AcpEvent.SessionDeleted)
             "_devingo/agent_dead" -> emit(
@@ -1584,6 +1641,9 @@ open class AcpClient(
             ?.let { it.longOrNull?.toInt() ?: it.doubleOrNull?.toInt() ?: it.textOrNull?.toIntOrNull() }
 
     private fun failAll(reason: String, emitEvent: Boolean = true) {
+        // A dead socket can no longer deliver the late response a timeout
+        // tombstone was kept for; journal replay accounts for that seq instead.
+        timedOutCalls.clear()
         // Claim each deferred with an atomic remove — a put() racing a
         // values() snapshot + clear() could strand it uncompleted forever.
         pending.entries.forEach {
@@ -1601,6 +1661,9 @@ open class AcpClient(
         private const val TAG = "AcpClient"
         /** 3.75 MiB — the bridge's 4 MiB read limit minus JSON/framing headroom. */
         internal const val MAX_FRAME_BYTES = 3_932_160L
+        /** Short grace for late responses to timed-out session requests. */
+        private const val TIMED_OUT_CALL_TTL_MS = 2 * 60_000L
+        private const val TIMED_OUT_CALL_CAP = 128
 
         /**
          * The `clientCapabilities._meta` declaration that unlocks devin's
