@@ -34,6 +34,7 @@ import com.devingo.app.acp.strField
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -76,7 +77,7 @@ class SessionStore(
     var cwd: String,
     private val client: AcpClient,
     private val json: Json,
-    private val notifier: Notifier,
+    private val notifier: SessionNotifier,
     internal val scope: CoroutineScope,
     private val onSessionReady: ((sessionId: String, cwd: String) -> Unit)? = null,
     /**
@@ -419,6 +420,13 @@ class SessionStore(
     @Volatile private var turnSignalSeen = false
     /** The hub-side prompt count's last broadcast/attach value — backs remoteTurn. */
     @Volatile private var hubTurnRunning = false
+    /**
+     * A turn_running marker landed since the current attach/load began —
+     * then it, not the attach-time snapshot, holds the live value. Scoped to
+     * the attach window: markers are live-only, so one missed while the
+     * socket was down must not pin a stale state past the reconnect.
+     */
+    private var turnSignalSinceAttach = false
 
     private fun openTurnGate() {
         turnEnded = false
@@ -784,6 +792,7 @@ class SessionStore(
         _numLiveSubagents.value = -1
         preLoadUserIds = currentMessages.filter { it.kind == Kind.User }.map { it.id }
         staged = mutableListOf()
+        turnSignalSinceAttach = false
     }
 
     /** `session/load` finished: timings remapped, staged copy committed.
@@ -796,10 +805,10 @@ class SessionStore(
         replaying = false
         attached = true
         // Same own-job exclusion as markAttached — the count is hub-side
-        // and includes our in-flight prompts. Under the hub signal a marker
-        // that landed mid-load already holds the live value — reseeding from
-        // the attach-time snapshot would regress it.
-        if (!turnSignalSeen) hubTurnRunning = running
+        // and includes our in-flight prompts. A marker that landed mid-load
+        // already holds the live value — reseeding from the attach-time
+        // snapshot would regress it.
+        if (!turnSignalSinceAttach) hubTurnRunning = running
         remoteTurn = hubTurnRunning &&
             promptJob?.isActive != true && steerJob?.isActive != true
         if (remoteTurn) openTurnGate() else turnEnded = true
@@ -866,6 +875,7 @@ class SessionStore(
      */
     private fun onTurnRunningSignal(running: Boolean) {
         turnSignalSeen = true
+        turnSignalSinceAttach = true
         hubTurnRunning = running
         if (running) {
             openTurnGate()
@@ -1710,7 +1720,9 @@ class SessionStore(
     private fun steerMerged(merged: String) {
         append(Kind.User, merged, steered = true)
         promptAcked = true // the turn is live; a steer failure isn't a lost echo
-        steerJob = scope.launch {
+        // Same LAZY start as launchPrompt — the job must be steerJob before
+        // its body's rising-edge refresh runs.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             remoteTurn = false // our own call now speaks for the turn
             openTurnGate() // a turn IS in flight again
             val epoch = turnEpoch
@@ -1742,9 +1754,13 @@ class SessionStore(
                 if (turnSignalSeen) {
                     remoteTurn = hubTurnRunning && promptJob?.isActive != true
                 }
+                // Same self-exclusion as launchPrompt's finally.
+                if (steerJob === coroutineContext[Job]) steerJob = null
                 refreshRunning()
             }
         }
+        steerJob = job
+        job.start()
     }
 
     /**
@@ -1936,7 +1952,11 @@ class SessionStore(
             Kind.User, text, attachments = attachments, steered = steered,
         )
         promptAcked = false
-        promptJob = scope.launch {
+        // LAZY + start(): the store scope runs on Main.immediate, so a plain
+        // launch would execute the body (and its rising-edge refresh) before
+        // promptJob is assigned — running would only light up a WS round
+        // trip later, on the hub's turn_running echo.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             remoteTurn = false // our own job now speaks for the turn
             openTurnGate() // a turn IS in flight again
             val epoch = turnEpoch
@@ -1977,6 +1997,11 @@ class SessionStore(
                 if (turnSignalSeen) {
                     remoteTurn = hubTurnRunning && steerJob?.isActive != true
                 }
+                // A job is still isActive inside its own finally — left in
+                // place, refreshRunning below would count this finished turn
+                // as live and the falling edge (UI idle, queue drain) would
+                // never fire.
+                if (promptJob === coroutineContext[Job]) promptJob = null
                 // refreshRunning's falling edge releases the next queued
                 // prompt — no explicit drain here or it would send two.
                 refreshRunning()
@@ -1996,6 +2021,8 @@ class SessionStore(
                 }
             }
         }
+        promptJob = job
+        job.start()
     }
 
     /**
@@ -2218,47 +2245,79 @@ class SessionStore(
     }
 
     fun setMode(modeId: String) {
+        val before = _ui.value.currentModeId
         _ui.update { it.copy(currentModeId = modeId) }
-        scope.launch {
-            try {
-                client.setMode(sessionId, modeId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                append(Kind.Error, "切换模式失败: ${e.display()}")
-            }
-        }
+        applyConfigChange(
+            failure = "切换模式失败",
+            revert = {
+                _ui.update { if (it.currentModeId == modeId) it.copy(currentModeId = before) else it }
+            },
+        ) { client.setMode(sessionId, modeId) }
     }
 
     /** Generic config setter for extraConfigOptions (effort and friends). */
     fun setConfigOption(configId: String, value: String) {
-        _ui.update { st ->
+        val before = _ui.value.extraConfigOptions.firstOrNull { it.id == configId }?.currentValue
+        fun withValue(v: String?) = _ui.update { st ->
             st.copy(
                 extraConfigOptions = st.extraConfigOptions.map {
-                    if (it.id == configId) it.copy(currentValue = value) else it
+                    if (it.id == configId) it.copy(currentValue = v) else it
                 },
             )
         }
-        scope.launch {
-            try {
-                client.setConfigOption(sessionId, configId, value)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                append(Kind.Error, "切换设置失败: ${e.display()}")
-            }
-        }
+        withValue(value)
+        applyConfigChange(
+            failure = "切换设置失败",
+            revert = {
+                val now = _ui.value.extraConfigOptions.firstOrNull { it.id == configId }
+                if (now?.currentValue == value) withValue(before)
+            },
+        ) { client.setConfigOption(sessionId, configId, value) }
     }
 
     fun setModel(modelId: String) {
+        val before = _ui.value.currentModelId
         _ui.update { it.copy(currentModelId = modelId) }
+        applyConfigChange(
+            failure = "切换模型失败",
+            revert = {
+                _ui.update { if (it.currentModelId == modelId) it.copy(currentModelId = before) else it }
+            },
+        ) { client.setModel(sessionId, modelId) }
+    }
+
+    /**
+     * Send one config change and settle the picker on the agent's answer:
+     * the response's option set is authoritative (a model switch resets the
+     * effort level and swaps its choices), and a rejected change rolls the
+     * optimistic value back so the top bar never names a setting that
+     * isn't in effect.
+     */
+    private fun applyConfigChange(
+        failure: String,
+        revert: () -> Unit,
+        call: suspend () -> List<ConfigOption>,
+    ) {
         scope.launch {
             try {
-                client.setModel(sessionId, modelId)
+                val options = call()
+                applyConfigOptions(options)
+                // The answer is the agent's complete set: an option the new
+                // model doesn't offer (no effort levels) must leave the sheet.
+                if (options.isNotEmpty()) {
+                    _ui.update { st ->
+                        st.copy(
+                            extraConfigOptions = st.extraConfigOptions.filter { o ->
+                                options.any { it.id == o.id }
+                            },
+                        )
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                append(Kind.Error, "切换模型失败: ${e.display()}")
+                revert()
+                append(Kind.Error, "$failure: ${e.display()}")
             }
         }
     }

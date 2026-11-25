@@ -81,3 +81,9 @@
 2026-11-24 21:25 | 修复冷隧道误报：Running 后首个 tailnet 探测超 1.5s 预算报 bridge 不可达，补一轮 6s 重试
 2026-11-24 22:28 | turn-state authority: bridge broadcasts _devingo/turn_running on prompt-count transitions; client remoteTurn driven by it (frame inference retired) — post-end stragglers can't wedge running + cold-tunnel probe retry
 2026-11-24 22:50 | review 修复：turn_running 改纯 live 推送(不入journal, 修 load 窗口丢失+旧客户端 reattach 风暴)；'!' shell prompt 不计 running；RemoteTurnEnd 清理让位 signal；finishLoad seeding 门控
+2026-11-24 23:05 | 发版 v0.2.2：turn-state authority 修复 + 冷隧道探测重试，CI Release 出包
+2026-11-24 23:59 | t3code 转录移植：活动行=当前动作+shimmer（live 不空行）、settled 行带步数、动效 token 统一（180/140/120/220@<3s）、Stop 置灰 ≤10s、bridge needLoad 补 running
+2026-11-25 00:10 | review 修复：活动行兜底全 live 覆盖、stopping 提升防层换/会话泄漏、cancelTurn 看门狗幂等
+2026-11-25 00:29 | v0.2.3 发版：转录活动行可见化+动效统一+Stop 置灰+cancel 幂等，bridge needLoad 补 running
+2026-11-25 08:42 | 安装并连接 Tutti Computer 0.2.141 至目标账号，computerId=1c8cf06b-ab66-53e2-b9d8-1a0b19a40d0b，overallStatus=ready
+2026-11-25 03:42 | v0.2.4 批0：wedge/LAZY/turnSignalSinceAttach/config 回写基线修复 + Motion 基础编译修正，新增 SessionStoreTestHarness 与 4 项基线单测；debug/release Kotlin 编译与 testDebugUnitTest 绿

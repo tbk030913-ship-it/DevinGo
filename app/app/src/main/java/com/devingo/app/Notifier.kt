@@ -12,6 +12,18 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
+/** The session-store notification surface; tests substitute a recording fake. */
+interface SessionNotifier {
+    fun notifyPermissionPending(
+        title: String,
+        sessionId: String? = null,
+        id: Int = Notifier.ID_PERMISSION,
+        headline: String = "DevinGo 需要授权",
+    )
+
+    fun notifyTurnDone(title: String, sessionId: String? = null)
+}
+
 /**
  * Local notifications for events the user may miss while the app is
  * backgrounded. Three channels: permission requests (high importance),
@@ -19,7 +31,7 @@ import androidx.core.content.ContextCompat
  * posted by [SessionService]. Posts are gated on the Prefs switches and on
  * "仅在后台时提醒" at post time.
  */
-class Notifier(context: Context) {
+class Notifier(context: Context) : SessionNotifier {
 
     private val appContext = context.applicationContext
     private val prefs = Prefs(appContext)
@@ -75,11 +87,11 @@ class Notifier(context: Context) {
                 AppVisibility.chatSessionId == sessionId)
 
     /** The agent is blocked on a permission decision (or a question). */
-    fun notifyPermissionPending(
+    override fun notifyPermissionPending(
         title: String,
-        sessionId: String? = null,
-        id: Int = ID_PERMISSION,
-        headline: String = "DevinGo 需要授权",
+        sessionId: String?,
+        id: Int,
+        headline: String,
     ) {
         if (!prefs.notifyPermission || !shouldPost(sessionId)) return
         post(
@@ -93,7 +105,7 @@ class Notifier(context: Context) {
     }
 
     /** A prompt turn finished while the user may not be watching. */
-    fun notifyTurnDone(title: String, sessionId: String? = null) {
+    override fun notifyTurnDone(title: String, sessionId: String?) {
         if (!prefs.notifyTurnDone || !shouldPost(sessionId)) return
         post(
             channelId = CHANNEL_TURN,
@@ -155,7 +167,7 @@ class Notifier(context: Context) {
         /** Intent extra carrying the sessionId a notification belongs to. */
         const val EXTRA_SESSION_ID = "devingo.sessionId"
         const val REQ_POST_NOTIFICATIONS = 4201
-        private const val ID_PERMISSION = 1001
+        const val ID_PERMISSION = 1001
         private const val ID_TURN_DONE = 1002
         const val ID_ELICITATION = 1003
         const val ID_SECRET = 1004

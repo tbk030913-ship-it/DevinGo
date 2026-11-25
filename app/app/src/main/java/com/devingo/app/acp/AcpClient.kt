@@ -259,7 +259,7 @@ class IncomingRequest(
  * ACP client over WebSocket. Speaks one JSON-RPC message per WS text frame,
  * matching the bridge's newline framing for `devin acp` stdio.
  */
-class AcpClient(
+open class AcpClient(
     private val json: Json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
@@ -486,7 +486,7 @@ class AcpClient(
      * Prompt with arbitrary content blocks — text, image/audio
      * (`data`+`mimeType`), resource links (`uri`+`name`), …
      */
-    suspend fun promptBlocks(sessionId: String, blocks: List<ContentBlock>): PromptResult = request(
+    open suspend fun promptBlocks(sessionId: String, blocks: List<ContentBlock>): PromptResult = request(
         AcpMethods.SESSION_PROMPT,
         json.encodeToJsonElement(PromptParams(sessionId, blocks)),
         timeoutMs = 0, // a turn can run for a very long time
@@ -516,11 +516,21 @@ class AcpClient(
         )
     }
 
-    /** Set any `configOptions` entry (mode/model/custom) on a live session. */
-    suspend fun setConfigOption(sessionId: String, configId: String, value: String) = request(
+    /**
+     * Set any `configOptions` entry (mode/model/custom) on a live session.
+     * Returns the agent's full post-change option set: a model switch
+     * re-seeds dependent options (devin resets `thought_level` to the new
+     * model's default and swaps its choices), so callers apply this instead
+     * of trusting their optimistic copy.
+     */
+    open suspend fun setConfigOption(
+        sessionId: String,
+        configId: String,
+        value: String,
+    ): List<ConfigOption> = request(
         AcpMethods.SESSION_SET_CONFIG_OPTION,
         json.encodeToJsonElement(SetConfigOptionParams(sessionId, configId, value)),
-    )
+    ).let { json.decodeFromJsonElement<SessionNewResult>(it["result"] ?: it).configOptions }
 
     /**
      * `session/list` — returns the raw result JsonObject so callers can pick
@@ -1050,7 +1060,13 @@ class AcpClient(
         if (error != null) {
             val code = error["code"]?.jsonPrimitive?.textOrNull?.toIntOrNull() ?: -1
             val message = error["message"]?.jsonPrimitive?.textOrNull ?: "未知错误"
-            call.deferred.completeExceptionally(AcpException(message, code))
+            // devin puts the actionable reason in a string `data` ("Invalid
+            // value 'x' for config option 'model'") behind a generic message.
+            val detail = (error["data"] as? JsonPrimitive)?.textOrNull
+                ?.takeIf { it.isNotBlank() && it != message }
+            call.deferred.completeExceptionally(
+                AcpException(if (detail != null) "$message: $detail" else message, code),
+            )
         } else {
             call.deferred.complete(obj)
         }

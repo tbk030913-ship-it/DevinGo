@@ -1,6 +1,7 @@
 # Android / Gradle
 app/build/
 app/.gradle/
+app/.kotlin/
 app/local.properties
 app/app/build/
 app/app/release/

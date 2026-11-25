@@ -6,10 +6,15 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.devingo.app.ui.LocalMotion
+import com.devingo.app.ui.MotionScheme
+import com.devingo.app.ui.isReducedMotion
 
 // DevinGo v2 mirrors Devin's own Android app: a light-only neutral palette
 // sampled from the reference screenshots. Primary actions are black; the
@@ -110,12 +115,16 @@ private val DevinGoTypography = Typography().let { base ->
 
 @Composable
 fun DevinGoTheme(content: @Composable () -> Unit) {
-    // MaterialTheme's default motion scheme is the standard one; the
-    // MotionScheme type itself is Kotlin-internal in material3 1.4.0.
-    MaterialTheme(
-        colorScheme = Light,
-        typography = DevinGoTypography,
-        shapes = DevinGoShapes,
-        content = content,
-    )
+    // MaterialTheme's MotionScheme type is Kotlin-internal in material3
+    // 1.4.0, so the app's own motion language rides LocalMotion instead.
+    val reduced = isReducedMotion()
+    val motion = remember(reduced) { MotionScheme(reduced) }
+    CompositionLocalProvider(LocalMotion provides motion) {
+        MaterialTheme(
+            colorScheme = Light,
+            typography = DevinGoTypography,
+            shapes = DevinGoShapes,
+            content = content,
+        )
+    }
 }
