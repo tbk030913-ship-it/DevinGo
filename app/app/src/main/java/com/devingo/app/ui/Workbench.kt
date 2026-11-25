@@ -51,9 +51,18 @@ val MonoFamily = FontFamily(Font(R.font.jetbrains_mono))
 @Composable
 fun isReducedMotion(): Boolean = LocalMotion.current.reduced
 
-private fun systemReducedMotion(resolver: ContentResolver): Boolean =
-    Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f ||
-        Settings.Global.getFloat(resolver, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f) == 0f
+/**
+ * T7.0's system half: reduced when *either* animation scale is off —
+ * the animator scale gates most motion, but a user can zero the
+ * transition scale alone and the design must still respect it.
+ */
+internal fun reducedFromScales(animatorScale: Float, transitionScale: Float): Boolean =
+    animatorScale == 0f || transitionScale == 0f
+
+private fun systemReducedMotion(resolver: ContentResolver): Boolean = reducedFromScales(
+    Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f),
+    Settings.Global.getFloat(resolver, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f),
+)
 
 /**
  * Live view of the system's reduced-motion setting: a ContentObserver on
