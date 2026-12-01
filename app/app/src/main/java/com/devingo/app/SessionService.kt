@@ -78,6 +78,17 @@ class SessionService : Service() {
                     permissionRequestId = intent.getLongExtra(EXTRA_REQUEST_ID, 0L),
                     permissionToolCallId = intent.getStringExtra(EXTRA_TOOL_CALL_ID),
                     pendingCount = intent.getIntExtra(EXTRA_PENDING_COUNT, 0),
+                    action = intent.getStringExtra(EXTRA_ACTION),
+                    steps = intent.getIntExtra(EXTRA_STEPS, 0),
+                    filesChanged = intent.getIntExtra(EXTRA_FILES_CHANGED, 0),
+                    added = intent.getIntExtra(EXTRA_ADDED, 0),
+                    removed = intent.getIntExtra(EXTRA_REMOVED, 0),
+                    planDone = intent.getIntExtra(EXTRA_PLAN_DONE, 0),
+                    planTotal = intent.getIntExtra(EXTRA_PLAN_TOTAL, 0),
+                    planCurrent = intent.getStringExtra(EXTRA_PLAN_CURRENT),
+                    queued = intent.getIntExtra(EXTRA_QUEUED, 0),
+                    errorSummary = intent.getStringExtra(EXTRA_ERROR_SUMMARY),
+                    finishedElapsedMs = intent.getLongExtra(EXTRA_FINISHED_ELAPSED, 0L),
                 )
                 lastActivity = readActivity(intent)
             }
@@ -190,12 +201,12 @@ class SessionService : Service() {
         val builder = NotificationCompat.Builder(this, Notifier.CHANNEL_SESSION)
             .setSmallIcon(R.drawable.ic_stat_devingo)
             .setOngoing(true)
+            // T6.5: no "打开" action — the card body itself is the way in.
             .setOnlyAlertOnce(true)
             .setSilent(true)
             // Colorized notifications can't be promoted to Live Updates.
             .setColorized(false)
             .setContentIntent(openIntent(REQ_CONTENT, status))
-            .addAction(0, "打开", openIntent(REQ_OPEN, status))
 
         // ≥2 live session rows switch the card to the multi-session
         // aggregate; a single session keeps the rich per-session card.
@@ -225,10 +236,38 @@ class SessionService : Service() {
                     broadcastIntent(requestKey(status) * 2 + 1, PermissionActionReceiver.ACTION_DENY, status),
                 )
         }
+        // T6.5: a running turn offers 停止 — same broadcast pattern as the
+        // permission actions (no activity trampoline), keyed per session.
+        if (status.state == LiveStatus.State.Working) {
+            builder.addAction(
+                0, "停止",
+                PendingIntent.getBroadcast(
+                    this, REQ_STOP_BASE + (status.sessionId?.hashCode() ?: 0),
+                    Intent(this, PermissionActionReceiver::class.java)
+                        .setAction(PermissionActionReceiver.ACTION_STOP_TURN)
+                        .putExtra(Notifier.EXTRA_SESSION_ID, status.sessionId),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
+        }
+        // T6.5: a finished turn with an actual diff offers 查看改动 — opens
+        // the session and asks ChatScreen for the review sheet.
+        if (status.state == LiveStatus.State.Done && status.filesChanged > 0) {
+            builder.addAction(
+                0, "查看改动",
+                PendingIntent.getActivity(
+                    this, REQ_REVIEW_BASE + (status.sessionId?.hashCode() ?: 0),
+                    Intent(this, MainActivity::class.java)
+                        .putExtra(Notifier.EXTRA_SESSION_ID, status.sessionId)
+                        .putExtra(EXTRA_OPEN_REVIEW, true),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
+        }
         return builder.build()
     }
 
-    /** The single-session card — the shape [LiveStatus] has always had. */
+    /** The single-session card — the layered shape T6.4 specifies. */
     private fun applyStatusStyle(builder: NotificationCompat.Builder, status: LiveStatus) {
         when (status.state) {
             LiveStatus.State.Working -> {
@@ -239,11 +278,32 @@ class SessionService : Service() {
                         status.startedAtMillis.takeIf { it > 0 }
                             ?: System.currentTimeMillis(),
                     )
+                    // A plan maps onto the API-36 segmented bar (one segment
+                    // per entry, filled to done/total); no plan → the same
+                    // indeterminate bar as before. androidx.core 1.18 carries
+                    // ProgressStyle/Segment — no legacy fallback needed.
                     .setStyle(
-                        NotificationCompat.ProgressStyle()
-                            .setProgressIndeterminate(true),
+                        if (status.planTotal > 0) {
+                            NotificationCompat.ProgressStyle()
+                                .setProgressSegments(
+                                    List(status.planTotal) {
+                                        NotificationCompat.ProgressStyle.Segment(1)
+                                    },
+                                )
+                                .setProgress(status.planDone * 100 / status.planTotal)
+                        } else {
+                            NotificationCompat.ProgressStyle()
+                                .setProgressIndeterminate(true)
+                        },
                     )
-                    .setShortCriticalText("工作中")
+                    .setShortCriticalText(
+                        if (status.planTotal > 0) {
+                            "${status.planDone}/${status.planTotal}"
+                        } else {
+                            "工作中"
+                        },
+                    )
+                    .setSubText(liveSubText(status))
                     .setRequestPromotedOngoing(status.promoteOngoing)
             }
             LiveStatus.State.NeedsPermission -> {
@@ -274,6 +334,7 @@ class SessionService : Service() {
                 builder
                     .setCategory(NotificationCompat.CATEGORY_SERVICE)
                     .setShortCriticalText("失败")
+                    .setSubText(elapsedSubText(status))
                     .setRequestPromotedOngoing(status.promoteOngoing)
                     .setTimeoutAfter(DONE_VISIBLE_MS)
             }
@@ -284,6 +345,24 @@ class SessionService : Service() {
             }
         }
     }
+
+    /** Working third line: 第 N 步 · +A −R · 排队 Q — only what's known. */
+    private fun liveSubText(status: LiveStatus): CharSequence? = listOfNotNull(
+        if (status.steps > 0) "第 ${status.steps} 步" else null,
+        if (status.added > 0 || status.removed > 0) {
+            "+${status.added} −${status.removed}"
+        } else {
+            null
+        },
+        if (status.queued > 0) "排队 ${status.queued}" else null,
+    ).joinToString(" · ").takeIf { it.isNotBlank() }
+
+    /** The Failed card's third line: how long the turn lasted. */
+    private fun elapsedSubText(status: LiveStatus): CharSequence? =
+        status.finishedElapsedMs.takeIf { it > 0 }?.let {
+            val s = it / 1000
+            "用时 ${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+        }
 
     /**
      * The multi-session aggregate (N6.3, port of t3code's agent-activity
@@ -321,7 +400,9 @@ class SessionService : Service() {
     }
 
     private fun notificationTitle(status: LiveStatus): String = when (status.state) {
-        LiveStatus.State.Working -> "Devin 正在工作"
+        // T6.4: the session name headlines its own running card; the action
+        // is the body and 第 N 步/+A −R/排队 lives in subText.
+        LiveStatus.State.Working -> status.title
         LiveStatus.State.NeedsPermission -> "需要你的授权"
         LiveStatus.State.NeedsInput -> "需要你的回答"
         LiveStatus.State.Reconnecting -> "正在重连…"
@@ -399,8 +480,13 @@ class SessionService : Service() {
         const val EXTRA_NOTIFICATION_ACTION = "live_notification_action"
         const val EXTRA_ACTION_ALLOW = "allow"
         const val EXTRA_ACTION_DENY = "deny"
+        /** T6.5: "查看改动" opens the session AND asks for its review sheet. */
+        const val EXTRA_OPEN_REVIEW = "live_open_review"
         private const val REQ_CONTENT = 0
-        private const val REQ_OPEN = 1
+        // Per-session PendingIntent identity — a stale card's action still
+        // carries ITS session (extras aren't part of the identity).
+        private const val REQ_STOP_BASE = 10_000
+        private const val REQ_REVIEW_BASE = 20_000
         private const val EXTRA_STATE = "live_state"
         private const val EXTRA_TITLE = "live_title"
         private const val EXTRA_DETAIL = "live_detail"
@@ -411,6 +497,18 @@ class SessionService : Service() {
         private const val EXTRA_REQUEST_ID = "live_permission_request_id"
         private const val EXTRA_TOOL_CALL_ID = "live_permission_tool_call_id"
         private const val EXTRA_PENDING_COUNT = "live_pending_count"
+        // T6.3: the full LiveStatus survives START_STICKY redelivery.
+        private const val EXTRA_ACTION = "live_action"
+        private const val EXTRA_STEPS = "live_steps"
+        private const val EXTRA_FILES_CHANGED = "live_files_changed"
+        private const val EXTRA_ADDED = "live_added"
+        private const val EXTRA_REMOVED = "live_removed"
+        private const val EXTRA_PLAN_DONE = "live_plan_done"
+        private const val EXTRA_PLAN_TOTAL = "live_plan_total"
+        private const val EXTRA_PLAN_CURRENT = "live_plan_current"
+        private const val EXTRA_QUEUED = "live_queued"
+        private const val EXTRA_ERROR_SUMMARY = "live_error_summary"
+        private const val EXTRA_FINISHED_ELAPSED = "live_finished_elapsed"
 
         /** Survives START_STICKY restarts while the process lives — the
          *  hero card's status (the aggregate's leading session). */
@@ -456,6 +554,17 @@ class SessionService : Service() {
                     .putExtra(EXTRA_REQUEST_ID, status.permissionRequestId)
                     .putExtra(EXTRA_TOOL_CALL_ID, status.permissionToolCallId)
                     .putExtra(EXTRA_PENDING_COUNT, status.pendingCount)
+                    .putExtra(EXTRA_ACTION, status.action)
+                    .putExtra(EXTRA_STEPS, status.steps)
+                    .putExtra(EXTRA_FILES_CHANGED, status.filesChanged)
+                    .putExtra(EXTRA_ADDED, status.added)
+                    .putExtra(EXTRA_REMOVED, status.removed)
+                    .putExtra(EXTRA_PLAN_DONE, status.planDone)
+                    .putExtra(EXTRA_PLAN_TOTAL, status.planTotal)
+                    .putExtra(EXTRA_PLAN_CURRENT, status.planCurrent)
+                    .putExtra(EXTRA_QUEUED, status.queued)
+                    .putExtra(EXTRA_ERROR_SUMMARY, status.errorSummary)
+                    .putExtra(EXTRA_FINISHED_ELAPSED, status.finishedElapsedMs)
                     .apply {
                         snapshot.extras.forEach { (k, v) -> putExtra(k, v) }
                     },

@@ -20,17 +20,46 @@ class PermissionActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val sessionId = intent.getStringExtra(Notifier.EXTRA_SESSION_ID)
-        val requestId = intent.getLongExtra(EXTRA_REQUEST_ID, 0L)
         val app = context.applicationContext as Application
         val cm = ConnectionManager.get(app)
         val store = sessionId?.let { cm.storeFor(it) }
+        if (intent.action == ACTION_STOP_TURN) {
+            // T6.5: the Working card's 停止 — answers the session pinned on
+            // the PendingIntent, in the background like 允许/拒绝.
+            if (store == null) {
+                runCatching {
+                    context.startActivity(
+                        Intent(context, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            .putExtra(Notifier.EXTRA_SESSION_ID, sessionId),
+                    )
+                }
+                return
+            }
+            store.cancelTurn()
+            val pending = goAsync()
+            cm.scope.launch {
+                try {
+                    withTimeoutOrNull(REFRESH_TIMEOUT_MS) {
+                        store.ui.first { !it.running }
+                    }
+                    runCatching {
+                        SessionService.update(app, snapshot(context, cm))
+                    }
+                } finally {
+                    pending.finish()
+                }
+            }
+            return
+        }
+        val requestId = intent.getLongExtra(EXTRA_REQUEST_ID, 0L)
         val countBefore = store?.pendingPermissionCount?.value ?: 0
         val answered = store?.resolvePermissionRequest(
             requestId = requestId,
             toolCallId = intent.getStringExtra(EXTRA_TOOL_CALL_ID),
             allow = intent.action == ACTION_ALLOW,
         ) == true
-        if (!answered || store == null) {
+        if (store == null || !answered) {
             // Nothing matched — don't decide for the user. Best effort: a
             // broadcast can't always launch an activity from the background
             // (Android 10+ BAL), where the still-posted card is the way in.
@@ -87,6 +116,8 @@ class PermissionActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_ALLOW = "com.devingo.app.PERMISSION_ALLOW"
         const val ACTION_DENY = "com.devingo.app.PERMISSION_DENY"
+        /** T6.5: the Working card's 停止 — cancels the pinned session's turn. */
+        const val ACTION_STOP_TURN = "com.devingo.app.STOP_TURN"
         const val EXTRA_REQUEST_ID = "devingo.permission_request_id"
         const val EXTRA_TOOL_CALL_ID = "devingo.permission_tool_call_id"
         /** Bounded wait for the answered request to pop before rebuilding. */

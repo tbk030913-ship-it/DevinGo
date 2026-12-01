@@ -25,18 +25,25 @@ class MainActivity : ComponentActivity() {
     private var pendingNotifActionSession: String? = null
     /** Session a notification tap opens — never an allow/deny target. */
     private var pendingNotifSession: String? = null
+    /** Session whose review sheet the "查看改动" action asks for (T6.5). */
+    private var pendingNotifReviewSession: String? = null
     /** (action, sessionId) — the extra pins which session's request answers. */
     private var notifActionHandler: ((String, String?) -> Unit)? = null
     private var notifSessionHandler: ((String) -> Unit)? = null
+    private var notifReviewHandler: ((String) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingNotifAction = intent?.getStringExtra(SessionService.EXTRA_NOTIFICATION_ACTION)
         val notifSid = intent?.getStringExtra(Notifier.EXTRA_SESSION_ID)
+        val openReview =
+            intent?.getBooleanExtra(SessionService.EXTRA_OPEN_REVIEW, false) == true
         // An allow/deny extra pins which session's request it answers; only a
         // plain notification tap (no action) is a request to navigate there.
         if (pendingNotifAction != null) {
             pendingNotifActionSession = notifSid
+        } else if (openReview && notifSid != null) {
+            pendingNotifReviewSession = notifSid
         } else {
             pendingNotifSession = notifSid
         }
@@ -102,6 +109,11 @@ class MainActivity : ComponentActivity() {
                     }
                     // A notification's sessionId routes to its owning session.
                     notifSessionHandler = { sid -> vm.openSession(sid) }
+                    // "查看改动" opens its session AND its review sheet (T6.5).
+                    notifReviewHandler = { sid ->
+                        vm.openSession(sid)
+                        vm.requestReviewOpen()
+                    }
                     LaunchedEffect(Unit) {
                         pendingNotifAction?.let {
                             notifActionHandler?.invoke(it, pendingNotifActionSession)
@@ -110,6 +122,8 @@ class MainActivity : ComponentActivity() {
                         pendingNotifActionSession = null
                         pendingNotifSession?.let { notifSessionHandler?.invoke(it) }
                         pendingNotifSession = null
+                        pendingNotifReviewSession?.let { notifReviewHandler?.invoke(it) }
+                        pendingNotifReviewSession = null
                     }
                     AppShell(vm, prefs)
                 }
@@ -132,9 +146,14 @@ class MainActivity : ComponentActivity() {
                 pendingNotifActionSession = sid
             }
         } else if (sid != null) {
-            // Only a plain notification tap navigates into its session.
-            val handler = notifSessionHandler
-            if (handler != null) handler(sid) else pendingNotifSession = sid
+            if (intent.getBooleanExtra(SessionService.EXTRA_OPEN_REVIEW, false)) {
+                val handler = notifReviewHandler
+                if (handler != null) handler(sid) else pendingNotifReviewSession = sid
+            } else {
+                // Only a plain notification tap navigates into its session.
+                val handler = notifSessionHandler
+                if (handler != null) handler(sid) else pendingNotifSession = sid
+            }
         }
     }
 
@@ -174,6 +193,7 @@ class MainActivity : ComponentActivity() {
         // with the Activity keeps the process-lived service path clean.
         notifActionHandler = null
         notifSessionHandler = null
+        notifReviewHandler = null
         super.onDestroy()
     }
 
