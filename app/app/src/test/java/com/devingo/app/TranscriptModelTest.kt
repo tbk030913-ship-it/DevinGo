@@ -230,6 +230,203 @@ class TranscriptModelTest {
         assertEquals(0, turn.filesChanged)
     }
 
+    // ---- T4.2: the running turn expands into per-step rows -----------------
+
+    @Test
+    fun `running turn emits header plus steps and bodies in wire order`() {
+        val model = buildTranscriptModel(
+            listOf(
+                item(1, Kind.User),
+                item(2, Kind.Thought),
+                item(3, Kind.Agent),
+                ChatItem(4, Kind.Tool, "读取", status = "in_progress",
+                    toolKind = "execute"),
+                item(5, Kind.Agent),
+            ),
+            running = true,
+        )
+        // Bottom-up (index 0 = visual bottom): the live turn's section is
+        // newest-first, header last (section top), user bubble above it.
+        assertTrue(model.rows[0] is RowKind.Status)
+        assertEquals(RowKind.Body(5, 1L), model.rows[1])
+        assertEquals(RowKind.WorkStep(1, "s4", newest = true), model.rows[2])
+        assertEquals(RowKind.Body(3, 1L), model.rows[3])
+        assertEquals(RowKind.WorkStep(1, "s2", newest = false), model.rows[4])
+        assertEquals(RowKind.WorkHeader(1), model.rows[5])
+        assertEquals(RowKind.User(1), model.rows[6])
+        // Emitted entries resolve against workEntryByKey.
+        assertEquals(
+            4L,
+            (model.workEntryByKey.getValue("s4") as WorkEntry.Step).item.id,
+        )
+        assertEquals(
+            2L,
+            (model.workEntryByKey.getValue("s2") as WorkEntry.Step).item.id,
+        )
+        // A single WorkStep carries newest — the live preview/shimmer flag.
+        assertEquals(
+            1,
+            model.rows.filterIsInstance<RowKind.WorkStep>().count { it.newest },
+        )
+    }
+
+    @Test
+    fun `settling the same turn folds back to a single work row`() {
+        val messages = listOf(
+            item(1, Kind.User),
+            item(2, Kind.Thought),
+            item(3, Kind.Agent),
+        )
+        val live = buildTranscriptModel(messages, running = true)
+        assertTrue(live.rows.any { it is RowKind.WorkHeader })
+        assertTrue(live.rows.any { it is RowKind.WorkStep })
+
+        val settled = buildTranscriptModel(messages, running = false)
+        assertTrue(settled.rows.none { it is RowKind.WorkHeader })
+        assertTrue(settled.rows.none { it is RowKind.WorkStep })
+        assertTrue(settled.rows.none { it is RowKind.WorkOlder })
+        assertEquals(RowKind.Work(1, live = false), settled.rows[1])
+        assertTrue(settled.workEntryByKey.isEmpty())
+    }
+
+    @Test
+    fun `live step keys stay stable across rebuilds`() {
+        val messages = listOf(
+            item(1, Kind.User),
+            item(2, Kind.Thought),
+            ChatItem(3, Kind.Tool, "读取", status = "in_progress",
+                toolKind = "read"),
+            ChatItem(4, Kind.Tool, "读取", status = "pending",
+                toolKind = "read"),
+        )
+        val first = buildTranscriptModel(messages, running = true)
+        val second = buildTranscriptModel(messages, running = true)
+        assertEquals(
+            first.rows.filterIsInstance<RowKind.WorkStep>(),
+            second.rows.filterIsInstance<RowKind.WorkStep>(),
+        )
+        // The two consecutive read tools grouped — anchored on the first
+        // member's id; the thought stays its own step ahead of the group.
+        assertEquals(
+            listOf(
+                RowKind.WorkStep(1, "g3", newest = true),
+                RowKind.WorkStep(1, "s2", newest = false),
+            ),
+            first.rows.filterIsInstance<RowKind.WorkStep>(),
+        )
+    }
+
+    @Test
+    fun `read tools group only within an uninterrupted run`() {
+        val model = buildTranscriptModel(
+            listOf(
+                item(1, Kind.User),
+                ChatItem(2, Kind.Tool, "a", status = "completed", toolKind = "read"),
+                ChatItem(3, Kind.Tool, "b", status = "completed", toolKind = "read"),
+                item(4, Kind.Agent),
+                ChatItem(5, Kind.Tool, "c", status = "completed", toolKind = "read"),
+                ChatItem(6, Kind.Tool, "d", status = "completed", toolKind = "read"),
+            ),
+            running = true,
+        )
+        assertEquals(RowKind.WorkStep(1, "g5", newest = true), model.rows[1])
+        assertEquals(RowKind.Body(4, 1L), model.rows[2])
+        assertEquals(RowKind.WorkStep(1, "g2", newest = false), model.rows[3])
+        assertEquals(RowKind.WorkHeader(1), model.rows[4])
+        assertEquals(
+            2,
+            (model.workEntryByKey.getValue("g5") as WorkEntry.ToolGroup)
+                .items.size,
+        )
+    }
+
+    @Test
+    fun `steps past the live cap fold into one older row`() {
+        val messages = buildList {
+            add(item(1, Kind.User))
+            for (i in 0 until 45) {
+                add(
+                    ChatItem(10 + i.toLong(), Kind.Tool, "t$i",
+                        status = "completed", toolKind = "execute"),
+                )
+            }
+        }
+        val model = buildTranscriptModel(messages, running = true)
+        assertEquals(
+            LIVE_STEP_CAP,
+            model.rows.count { it is RowKind.WorkStep },
+        )
+        val older = model.rows.filterIsInstance<RowKind.WorkOlder>().single()
+        assertEquals(5, older.hidden)
+        // The fold line sits right above the newest visible steps (a
+        // higher index in the reversed list) and below the header.
+        val lastStep = model.rows.indexOfLast { it is RowKind.WorkStep }
+        assertEquals(lastStep + 1, model.rows.indexOf(older))
+        assertEquals(
+            RowKind.WorkHeader(1),
+            model.rows[model.rows.indexOf(older) + 1],
+        )
+        assertEquals(LIVE_STEP_CAP, model.workEntryByKey.size)
+    }
+
+    @Test
+    fun `showAllLiveSteps lifts the live cap`() {
+        val messages = buildList {
+            add(item(1, Kind.User))
+            for (i in 0 until 45) {
+                add(
+                    ChatItem(10 + i.toLong(), Kind.Tool, "t$i",
+                        status = "completed", toolKind = "execute"),
+                )
+            }
+        }
+        val model = buildTranscriptModel(
+            messages, running = true, showAllLiveSteps = setOf(1),
+        )
+        assertEquals(45, model.rows.count { it is RowKind.WorkStep })
+        assertTrue(model.rows.none { it is RowKind.WorkOlder })
+        // The oldest step is still emitted — right under the header.
+        assertEquals(
+            RowKind.WorkStep(1, "s10", newest = false),
+            model.rows[model.rows.indexOfFirst { it is RowKind.WorkHeader } - 1],
+        )
+    }
+
+    @Test
+    fun `collapsed live turn keeps the compact work row`() {
+        val model = buildTranscriptModel(
+            listOf(
+                item(1, Kind.User),
+                item(2, Kind.Thought),
+                item(3, Kind.Agent),
+            ),
+            running = true,
+            collapsedLiveTurns = setOf(1),
+        )
+        assertTrue(model.rows.none { it is RowKind.WorkHeader })
+        assertTrue(model.rows.none { it is RowKind.WorkStep })
+        assertEquals(RowKind.Work(1, live = true), model.rows[1])
+        assertEquals(RowKind.Body(3, 1L), model.rows[2])
+    }
+
+    @Test
+    fun `live turn transport banners stay at the bottom edge`() {
+        val model = buildTranscriptModel(
+            listOf(
+                item(1, Kind.User),
+                item(2, Kind.Thought),
+                item(3, Kind.System, transport = true),
+                item(4, Kind.Agent),
+            ),
+            running = true,
+        )
+        assertTrue(model.rows[0] is RowKind.Status)
+        assertEquals(RowKind.Body(3, 1L), model.rows[1])
+        assertEquals(RowKind.Body(4, 1L), model.rows[2])
+        assertEquals(RowKind.WorkStep(1, "s2", newest = true), model.rows[3])
+        assertEquals(RowKind.WorkHeader(1), model.rows[4])
+    }
+
     @Test
     fun `create then edit in one turn merges as net creation`() {
         // A file written then immediately patched is still a creation —

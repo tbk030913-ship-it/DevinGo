@@ -194,7 +194,36 @@ sealed interface RowKind {
      * is the stable LazyColumn key.
      */
     data class Queue(val index: Int, val queuedId: Long) : RowKind
+
+    /**
+     * T4.2: the running turn's header row — the live turn renders as one
+     * header plus per-step rows instead of a single folded [Work]. Shares
+     * the settled [Work] row's LazyColumn key ("w$turnKey") so a finishing
+     * turn morphs in place instead of swapping items.
+     */
+    data class WorkHeader(val turnKey: Long) : RowKind
+
+    /**
+     * T4.2: one step of the running turn — a [WorkEntry.Step] (single
+     * thought/tool/answer) or [WorkEntry.ToolGroup]; [entryKey] resolves
+     * it in [TranscriptModel.workEntryByKey]. [newest] marks the
+     * chronologically last step only — the one-line thought preview and
+     * the liveness shimmer hang off it.
+     */
+    data class WorkStep(val turnKey: Long, val entryKey: String, val newest: Boolean) : RowKind
+
+    /**
+     * T4.2: the fold line over a running turn — steps older than the
+     * newest [LIVE_STEP_CAP] collapse into this single "更早 K 步" row.
+     */
+    data class WorkOlder(val turnKey: Long, val hidden: Int) : RowKind
 }
+
+/**
+ * T4.2: a running turn shows at most this many step rows — older steps
+ * fold into one [RowKind.WorkOlder] until the user asks for all of them.
+ */
+internal const val LIVE_STEP_CAP = 40
 
 /**
  * Everything the transcript renders, precomputed off the main thread.
@@ -216,6 +245,13 @@ data class TranscriptModel(
      * excluded so streaming stays bare markdown (U5.2).
      */
     val terminalAgentItemIds: Set<Long> = emptySet(),
+    /**
+     * T4.2: the running turn's emitted step entries, keyed by the
+     * [RowKind.WorkStep.entryKey] — "s<item.id>" for a Step, the group's
+     * own key for a ToolGroup. Folded (older-than-cap) entries are absent:
+     * they materialize once showAllLiveSteps re-emits them.
+     */
+    val workEntryByKey: Map<String, WorkEntry> = emptyMap(),
     /** Aggregated tool diffs — the review sheet's session/turn scopes. */
     val diffs: SessionDiffs = SessionDiffs.EMPTY,
 ) {
@@ -239,6 +275,13 @@ internal fun buildTranscriptModel(
      * (subagents are diverted out of `messages`).
      */
     subagentTurnIds: Set<Long> = emptySet(),
+    /**
+     * T4.2: live turns the user folded back to the compact single row —
+     * they render as [RowKind.Work](live = true) instead of expanding.
+     */
+    collapsedLiveTurns: Set<Long> = emptySet(),
+    /** T4.2: live turns whose "更早 K 步" fold was lifted (no cap). */
+    showAllLiveSteps: Set<Long> = emptySet(),
 ): TranscriptModel {
     val modelMessages = enrichDiffStats(messages)
     val turns = buildTurns(modelMessages)
@@ -249,6 +292,9 @@ internal fun buildTranscriptModel(
     val subagentKeys = subagentTurnIds.mapNotNullTo(HashSet()) {
         if (it in turnKeys) it else latestKey
     }
+    // T4.2: the running turn's emitted step entries — the LazyColumn rows
+    // carry only keys and resolve against this map.
+    val workEntryByKey = LinkedHashMap<String, WorkEntry>()
     val rows = buildList {
         if (messages.isNotEmpty() || queued.isNotEmpty()) add(RowKind.Status)
         // U5.4: parked prompts preview directly above the status line —
@@ -261,18 +307,26 @@ internal fun buildTranscriptModel(
             turn.body.asReversed().forEach { item ->
                 if (item.transport) add(RowKind.Body(item.id, turn.key))
             }
-            if (turn.work.isNotEmpty() || turn.key in subagentKeys ||
-                (isLast && running)
-            ) {
-                add(RowKind.Work(turn.key, isLast && running))
-            }
-            turn.body.asReversed().forEach { item ->
-                // Thoughts, tools and answered questions collapse into the
-                // turn's WorkRow — they never render as inline body items.
-                if (!item.transport && item.kind != Kind.Thought &&
-                    item.kind != Kind.Tool && item.kind != Kind.Answered
+            if (isLast && running && turn.key !in collapsedLiveTurns) {
+                // T4.2: the live turn expands — WorkHeader plus per-step
+                // WorkStep/Body rows in wire order, newest first.
+                emitLiveTurnRows(
+                    turn,
+                    showAll = turn.key in showAllLiveSteps,
+                    entrySink = workEntryByKey,
+                ) { add(it) }
+            } else {
+                if (turn.work.isNotEmpty() || turn.key in subagentKeys ||
+                    (isLast && running)
                 ) {
-                    add(RowKind.Body(item.id, turn.key))
+                    add(RowKind.Work(turn.key, isLast && running))
+                }
+                turn.body.asReversed().forEach { item ->
+                    // Thoughts, tools and answered questions collapse into
+                    // the turn's WorkRow — they never render inline.
+                    if (!item.transport && !isWorkItem(item)) {
+                        add(RowKind.Body(item.id, turn.key))
+                    }
                 }
             }
             turn.user?.let { add(RowKind.User(it.id)) }
@@ -291,6 +345,7 @@ internal fun buildTranscriptModel(
         rows = rows,
         itemById = modelMessages.associateBy { it.id },
         turnByKey = turns.associateBy { it.key },
+        workEntryByKey = workEntryByKey,
         lastItemId = modelMessages.lastOrNull()?.id,
         lastUserId = modelMessages.lastOrNull { it.kind == Kind.User }?.id,
         runningDetail = run {
@@ -324,6 +379,96 @@ internal fun buildTranscriptModel(
         terminalAgentItemIds = terminalAgentIds,
         diffs = buildSessionDiffs(turns),
     )
+}
+
+/** Kinds that fold into a turn's work log (never render as inline body). */
+private fun isWorkItem(item: ChatItem): Boolean =
+    item.kind == Kind.Thought || item.kind == Kind.Tool ||
+        item.kind == Kind.Answered
+
+/** A chronological piece of the live turn: a grouped work run, or one body item. */
+private sealed interface LivePart {
+    data class Steps(val entries: List<WorkEntry>) : LivePart
+    data class BodyRow(val item: ChatItem) : LivePart
+}
+
+/**
+ * T4.2: emit the running turn's rows — [RowKind.WorkHeader] followed by
+ * per-step [RowKind.WorkStep]s interleaved with [RowKind.Body] items in
+ * wire order (the mockup's "正文按时间顺序穿插在步骤之间"). Rows are a
+ * reversed list (index 0 = visual bottom), so this walks newest→oldest:
+ * the [RowKind.WorkHeader] is added LAST, landing at the section top.
+ *
+ * Maximal runs of work items group per run via [groupWorkEntries] — a
+ * group can't smear across an agent-text boundary. Steps beyond the
+ * newest [LIVE_STEP_CAP] fold into one [RowKind.WorkOlder] emitted at the
+ * fold line, unless [showAll]. Every emitted entry is parked in
+ * [entrySink] so row keys stay scalar.
+ */
+private fun emitLiveTurnRows(
+    turn: Turn,
+    showAll: Boolean,
+    entrySink: MutableMap<String, WorkEntry>,
+    add: (RowKind) -> Unit,
+) {
+    // Forward pass — split the body into chronological parts. Transport
+    // banners already emitted at the turn's bottom edge by the caller.
+    val parts = ArrayList<LivePart>()
+    val body = turn.body
+    var i = 0
+    while (i < body.size) {
+        val item = body[i]
+        when {
+            item.transport -> i++
+            !isWorkItem(item) -> {
+                parts += LivePart.BodyRow(item)
+                i++
+            }
+            else -> {
+                var end = i + 1
+                while (end < body.size && isWorkItem(body[end]) &&
+                    !body[end].transport
+                ) {
+                    end++
+                }
+                parts += LivePart.Steps(groupWorkEntries(body.subList(i, end)))
+                i = end
+            }
+        }
+    }
+    var total = 0
+    parts.forEach { if (it is LivePart.Steps) total += it.entries.size }
+    val cap = if (showAll) Int.MAX_VALUE else LIVE_STEP_CAP
+    val hidden = if (total > cap) total - cap else 0
+
+    var emitted = 0
+    var olderAdded = false
+    var newest = true
+    parts.asReversed().forEach { part ->
+        when (part) {
+            is LivePart.BodyRow -> add(RowKind.Body(part.item.id, turn.key))
+            is LivePart.Steps -> part.entries.asReversed().forEach { entry ->
+                if (emitted >= cap) {
+                    // First folded entry — the fold line sits right above
+                    // the newest visible step; later folds add nothing.
+                    if (!olderAdded) {
+                        add(RowKind.WorkOlder(turn.key, hidden))
+                        olderAdded = true
+                    }
+                } else {
+                    val key = when (entry) {
+                        is WorkEntry.Step -> "s${entry.item.id}"
+                        is WorkEntry.ToolGroup -> entry.key
+                    }
+                    entrySink[key] = entry
+                    add(RowKind.WorkStep(turn.key, key, newest))
+                    newest = false
+                    emitted++
+                }
+            }
+        }
+    }
+    add(RowKind.WorkHeader(turn.key))
 }
 
 // ---- diff stats (shared by WorkRow badges and DiffCard) --------------------

@@ -31,6 +31,7 @@ import com.devingo.app.acp.SessionModel
 import com.devingo.app.acp.SessionNewResult
 import com.devingo.app.acp.ToolCallInfo
 import com.devingo.app.acp.strField
+import com.devingo.app.ui.LiveTurnViewOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -415,6 +416,7 @@ class SessionStore(
     private var modelRunning = false
     private var modelQueued: List<QueuedPrompt> = emptyList()
     private var modelSubagentTurnIds: Set<Long> = emptySet()
+    private var modelLiveOptions = LiveTurnViewOptions.Options()
 
     private var nextItemId = 0L
     private var planItemId: Long? = null
@@ -540,10 +542,13 @@ class SessionStore(
                 // only the owning-turn set is structural for the model.
                 _subagents.map { l -> l.mapTo(HashSet()) { it.turnId } }
                     .distinctUntilChanged(),
-            ) { msgs, running, queued, subTurns ->
-                ModelInput(msgs, running, queued, subTurns)
-            }.collect { (msgs, running, queued, subTurns) ->
-                rebuildModel(msgs, running, queued, subTurns)
+                // T4.2: the live turn's step-view options — ChatScreen
+                // writes them, a change is a structural rebuild.
+                LiveTurnViewOptions.flow(sessionId),
+            ) { msgs, running, queued, subTurns, liveOptions ->
+                ModelInput(msgs, running, queued, subTurns, liveOptions)
+            }.collect { (msgs, running, queued, subTurns, liveOptions) ->
+                rebuildModel(msgs, running, queued, subTurns, liveOptions)
             }
         }
     }
@@ -561,6 +566,7 @@ class SessionStore(
         val running: Boolean,
         val queued: List<QueuedPrompt>,
         val subagentTurnIds: Set<Long>,
+        val liveOptions: LiveTurnViewOptions.Options,
     )
 
     private fun rebuildModel(
@@ -568,10 +574,12 @@ class SessionStore(
         running: Boolean,
         queued: List<QueuedPrompt>,
         subagentTurnIds: Set<Long> = emptySet(),
+        liveOptions: LiveTurnViewOptions.Options = LiveTurnViewOptions.Options(),
     ) {
         val old = modelMsgs
         if (queued == modelQueued && running == modelRunning &&
             subagentTurnIds == modelSubagentTurnIds &&
+            liveOptions == modelLiveOptions &&
             msgs.size == old.size && msgs.isNotEmpty()
         ) {
             val nl = msgs.last()
@@ -595,7 +603,12 @@ class SessionStore(
         modelRunning = running
         modelQueued = queued
         modelSubagentTurnIds = subagentTurnIds
-        _transcript.value = buildTranscriptModel(msgs, running, queued, subagentTurnIds)
+        modelLiveOptions = liveOptions
+        _transcript.value = buildTranscriptModel(
+            msgs, running, queued, subagentTurnIds,
+            collapsedLiveTurns = liveOptions.collapsedLiveTurns,
+            showAllLiveSteps = liveOptions.showAllLiveSteps,
+        )
         _streamingTail.value = msgs.lastOrNull()
     }
 
@@ -1119,6 +1132,9 @@ class SessionStore(
         // park that continuation (and the serial reattach loop) forever.
         attachBoundarySignal?.cancel()
         attachBoundarySignal = null
+        // T4.2: the session's live-view options die with the store — a
+        // fresh store starts with the turn expanded again.
+        LiveTurnViewOptions.release(sessionId)
         scope.coroutineContext[Job]?.cancel()
     }
 

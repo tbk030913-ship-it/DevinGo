@@ -46,9 +46,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +58,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -189,6 +193,12 @@ internal fun Transcript(
     expandedWork: Map<String, Boolean>,
     queued: List<QueuedPrompt>,
     onToggleWork: (String) -> Unit,
+    /** T4.2: live turn header/compact-row tap — fold ⇄ step rows. */
+    onToggleLiveSteps: (Long) -> Unit,
+    /** T4.2: the "更早 K 步" fold line — lift LIVE_STEP_CAP for this turn. */
+    onShowAllLiveSteps: (Long) -> Unit,
+    /** T4.3: a live step's detail opened — keep the turn open on settle. */
+    onLiveDetailExpanded: (Long) -> Unit,
     /** N6.1: a turn/file opens the native review sheet (turnKey, filePath?). */
     onReviewDiff: (Long, String?) -> Unit,
     onUserLongPress: (ChatItem) -> Unit,
@@ -214,11 +224,17 @@ internal fun Transcript(
 ) {
     // The row model arrives prebuilt (SessionStore, off the main thread) —
     // a tail item still streaming text overrides the model's copy below.
+    val motion = LocalMotion.current
+    val cs = MaterialTheme.colorScheme
+    // The 1dp work-log rail — same stroke the nested WorkLogColumn draws.
+    val railColor = cs.outlineVariant
     val rows = model.rows
     val itemById = model.itemById
     val turnByKey = model.turnByKey
     val lastItemId = model.lastItemId
     val terminalAgentItemIds = model.terminalAgentItemIds
+    // T4.2: the live turn's emitted step entries resolve row keys → entries.
+    val workEntryByKey = model.workEntryByKey
     // A7.4: subagents render inside their owning turn's work column; one
     // whose turn was evicted (or never recorded) parks on the latest turn.
     val latestTurnKey = turnByKey.keys.lastOrNull()
@@ -251,6 +267,11 @@ internal fun Transcript(
                 when (row) {
                     is RowKind.Status -> "status"
                     is RowKind.Work -> "w${row.turnKey}"
+                    // T4.2: the live header shares the settled row's key —
+                    // a finishing turn morphs in place (T4.3).
+                    is RowKind.WorkHeader -> "w${row.turnKey}"
+                    is RowKind.WorkStep -> "ws${row.turnKey}:${row.entryKey}"
+                    is RowKind.WorkOlder -> "wo${row.turnKey}"
                     is RowKind.Body -> "b${row.itemId}"
                     is RowKind.User -> "u${row.itemId}"
                     is RowKind.Queue -> "qp${row.queuedId}"
@@ -260,6 +281,21 @@ internal fun Transcript(
                 when (row) {
                     is RowKind.Status -> "status"
                     is RowKind.Work -> "work"
+                    is RowKind.WorkHeader -> "work"
+                    is RowKind.WorkOlder -> "older"
+                    is RowKind.WorkStep -> when (
+                        val e = model.workEntryByKey[row.entryKey]
+                    ) {
+                        is WorkEntry.Step -> when {
+                            e.item.kind == Kind.Thought -> "thought"
+                            e.item.kind == Kind.Answered -> "thought"
+                            e.item.diffs.isNotEmpty() -> "edit"
+                            e.item.toolKind == "execute" -> "exec"
+                            else -> "tool"
+                        }
+                        is WorkEntry.ToolGroup -> "group"
+                        null -> "step"
+                    }
                     is RowKind.Body -> itemById[row.itemId]?.kind?.name ?: "body"
                     is RowKind.User -> "user"
                     is RowKind.Queue -> "queue"
@@ -268,15 +304,23 @@ internal fun Transcript(
         ) { row ->
             // The LazyColumn stays full width so scrolling works anywhere;
             // item content centers inside a 720dp cap on wide screens.
+            // T4.3: live step/fold rows keep placement motion so the list
+            // converges smoothly when the turn settles; other rows keep
+            // B5's no-displacement rule.
+            val liveRowMotion = row is RowKind.WorkStep || row is RowKind.WorkOlder
             Box(
                 Modifier
                     .animateItem(
                         // No fade-in at this level — fresh-only entry lives
                         // in FreshEntry below; replays and streaming growth
-                        // appear instantly. Placement stays off (B5).
+                        // appear instantly.
                         fadeInSpec = null,
-                        placementSpec = null,
-                        fadeOutSpec = tween(FADE_OUT_MS),
+                        placementSpec = if (liveRowMotion) motion.spatial() else null,
+                        fadeOutSpec = if (liveRowMotion) {
+                            motion.exit()
+                        } else {
+                            tween(FADE_OUT_MS)
+                        },
                     )
                     .fillMaxWidth(),
                 contentAlignment = Alignment.TopCenter,
@@ -364,6 +408,107 @@ internal fun Transcript(
                                 onClick = { onEditQueued(q.id) },
                             )
                         }
+                        is RowKind.WorkHeader -> {
+                            val turn = turnByKey[row.turnKey] ?: return@items
+                            val timing = timings[turn.user?.id ?: turn.key]
+                            // T4.3: the running turn's header — the same
+                            // WorkRow in its live-steps mode so a settling
+                            // turn morphs into the folded row in place.
+                            WorkRow(
+                                turn = turn,
+                                tail = tail,
+                                tailItemId = lastItemId,
+                                live = true,
+                                liveSteps = true,
+                                timing = timing,
+                                expanded = false,
+                                onToggle = { onToggleLiveSteps(turn.key) },
+                                onShowDiff = { onReviewDiff(turn.key, null) },
+                                onReviewDiff = { path ->
+                                    onReviewDiff(turn.key, path)
+                                },
+                                subagents = subagentsByTurn[turn.key].orEmpty(),
+                                subagentActionsEnabled = subagentActionsEnabled,
+                                onSubagentOpen = onSubagentOpen,
+                                onSubagentBackground = onSubagentBackground,
+                                onSubagentForeground = onSubagentForeground,
+                                onSubagentCancel = onSubagentCancel,
+                            )
+                        }
+                        is RowKind.WorkStep -> {
+                            val turn = turnByKey[row.turnKey] ?: return@items
+                            val base = workEntryByKey[row.entryKey] ?: return@items
+                            // T3.1: only the row holding the streaming tail
+                            // reads it — the tail is the model's last item.
+                            val entry = if (
+                                lastItemId != null && base.hasItem(lastItemId)
+                            ) {
+                                tail.value?.let { base.withItem(it) } ?: base
+                            } else {
+                                base
+                            }
+                            // Same rail + indent the expanded WorkLogColumn
+                            // draws — each live step is its own Lazy row.
+                            WorkStepRow(
+                                entry = entry,
+                                live = true,
+                                newest = row.newest,
+                                expandedDetails = rememberSaveable(
+                                    row.entryKey,
+                                ) { mutableStateMapOf<Long, Boolean>() },
+                                onReviewDiff = { path ->
+                                    onReviewDiff(turn.key, path)
+                                },
+                                onDetailExpanded = {
+                                    onLiveDetailExpanded(turn.key)
+                                },
+                                modifier = Modifier
+                                    .padding(start = 7.dp)
+                                    .drawBehind {
+                                        drawRect(
+                                            color = railColor,
+                                            topLeft = Offset.Zero,
+                                            size = Size(1.dp.toPx(), size.height),
+                                        )
+                                    }
+                                    .padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+                            )
+                        }
+                        is RowKind.WorkOlder -> {
+                            Row(
+                                Modifier
+                                    .padding(start = 7.dp)
+                                    .drawBehind {
+                                        drawRect(
+                                            color = railColor,
+                                            topLeft = Offset.Zero,
+                                            size = Size(1.dp.toPx(), size.height),
+                                        )
+                                    }
+                                    .fillMaxWidth()
+                                    .heightIn(min = 40.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onShowAllLiveSteps(row.turnKey)
+                                    }
+                                    .padding(start = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    HugeIcons.ChevronRight, null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = cs.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "更早 ${row.hidden} 步",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         is RowKind.Work -> {
                             val turn = turnByKey[row.turnKey] ?: return@items
                             val timing = timings[turn.user?.id ?: turn.key]
@@ -375,8 +520,19 @@ internal fun Transcript(
                                 timing = timing,
                                 // T3.8: expansion keys off the replay-stable
                                 // user-text key, not the regenerated item id.
-                                expanded = expandedWork[turn.stableKey] == true,
-                                onToggle = { onToggleWork(turn.stableKey) },
+                                // A folded LIVE row stays compact — its steps
+                                // live in the separate rows it unfolds to.
+                                expanded = !row.live &&
+                                    expandedWork[turn.stableKey] == true,
+                                // T4.2: a compact LIVE row only exists when
+                                // the user folded it — its tap returns to
+                                // the step view instead of toggling the
+                                // inline log.
+                                onToggle = if (row.live) {
+                                    { onToggleLiveSteps(turn.key) }
+                                } else {
+                                    { onToggleWork(turn.stableKey) }
+                                },
                                 // N6.1 — the pill opens the review sheet
                                 // scoped to this turn.
                                 onShowDiff = { onReviewDiff(turn.key, null) },
@@ -465,6 +621,60 @@ private fun StatusLine(
 // ---- work row ------------------------------------------------------------------
 
 /**
+ * T4.2: does this entry hold the model's last item? Only the row that can
+ * own the streaming tail reads the tail state (T3.1).
+ */
+private fun WorkEntry.hasItem(id: Long): Boolean = when (this) {
+    is WorkEntry.Step -> item.id == id
+    is WorkEntry.ToolGroup -> items.any { it.id == id }
+}
+
+/** The tail-text overlay for live step rows — WorkRow's substitution. */
+private fun WorkEntry.withItem(item: ChatItem): WorkEntry = when (this) {
+    is WorkEntry.Step ->
+        if (this.item.id == item.id) WorkEntry.Step(item) else this
+    is WorkEntry.ToolGroup ->
+        if (items.none { it.id == item.id }) {
+            this
+        } else {
+            WorkEntry.ToolGroup(
+                key, toolKind,
+                items.map { if (it.id == item.id) item else it },
+            )
+        }
+}
+
+/**
+ * "正在思考…" — sent, running, nothing back yet (t3code ThreadThinkingRow).
+ * The live-steps header renders it under the header; the compact row keeps
+ * it as the whole row.
+ */
+@Composable
+private fun ThinkingShimmerRow() {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .padding(vertical = 12.dp)
+            .steppedShimmer(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            HugeIcons.Brain, null,
+            modifier = Modifier.size(14.dp),
+            tint = cs.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "正在思考…",
+            style = MaterialTheme.typography.labelLarge,
+            color = cs.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
  * The live turn's per-second "m:ss" ticker (T3.5) — a genuine leaf: the
  * ticking state is read only inside this non-inline composable, so the 1Hz
  * update recomposes this text alone instead of the whole WorkRow (Row and
@@ -512,6 +722,12 @@ private fun WorkRow(
     /** The model's last item id — the only item the streaming tail can be. */
     tailItemId: Long?,
     live: Boolean,
+    /**
+     * T4.3: the running turn's expanded header — chevron open, "· 第 N 步"
+     * counter, and none of the compact row's inline preview/step/fold
+     * content (the per-step Lazy rows below carry it).
+     */
+    liveSteps: Boolean = false,
     timing: TurnTiming?,
     expanded: Boolean,
     onToggle: () -> Unit,
@@ -526,11 +742,17 @@ private fun WorkRow(
     modifier: Modifier = Modifier,
 ) {
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
     // T3.1: the streaming tail is always the model's last message — when it
     // is a work item at all, it is this turn's LAST one. Rows that can't
     // contain it never read the state, so a chunk recomposes only the
-    // tail-owning row instead of every visible WorkRow.
-    val tailItem = if (tailItemId != null && turn.work.lastOrNull()?.id == tailItemId) {
+    // tail-owning row instead of every visible WorkRow. The live-steps
+    // header only needs the step COUNT — it must not subscribe to the
+    // tail's text either, so it skips the read entirely.
+    val tailItem = if (
+        !liveSteps && tailItemId != null &&
+        turn.work.lastOrNull()?.id == tailItemId
+    ) {
         tail.value
     } else {
         null
@@ -572,7 +794,7 @@ private fun WorkRow(
     // reads as frozen. Note Agent items live in turn.body, not turn.work.
     val lastTool = items.lastOrNull { it.isActiveTool() }
     val toolStep = lastTool?.text?.takeIf { it.isNotBlank() }
-    val isExec = toolStep != null && lastTool?.toolKind == "execute"
+    val isExec = toolStep != null && lastTool.toolKind == "execute"
     val currentStep = toolStep
         ?: if (!live) null
         // T4.1: skip transport banners — a mid-turn reconnect must not flip
@@ -596,7 +818,7 @@ private fun WorkRow(
     val awaitingFirst = live && turn.body.isEmpty() && subagents.isEmpty()
 
     val chevronRot by animateFloatAsState(
-        targetValue = if (expanded) 90f else 0f,
+        targetValue = if (expanded || liveSteps) 90f else 0f,
         animationSpec = tween(DISCLOSURE_MS),
         label = "workChevron",
     )
@@ -606,30 +828,11 @@ private fun WorkRow(
             .heightIn(min = 48.dp)
             .padding(vertical = 4.dp),
     ) {
-        if (awaitingFirst) {
-            Row(
-                Modifier
-                    .padding(vertical = 12.dp)
-                    .steppedShimmer(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    HugeIcons.Brain, null,
-                    modifier = Modifier.size(14.dp),
-                    tint = cs.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    "正在思考…",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = cs.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        if (awaitingFirst && !liveSteps) {
+            ThinkingShimmerRow()
             return@Column
         }
-        if (thought != null && (live || !expanded)) {
+        if (thought != null && (live || !expanded) && !liveSteps) {
             // t3code ThreadWorkGroupToggle: the thought line toggles too.
             Row(
                 Modifier
@@ -675,41 +878,76 @@ private fun WorkRow(
                     tint = cs.onSurfaceVariant,
                 )
                 Spacer(Modifier.width(6.dp))
-                if (live) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f, fill = false).steppedShimmer(),
-                    ) {
+                // T4.3: the label swaps in place — "工作中 …" ↔ "工作了
+                // X · N 步" — so a settling turn morphs its header into the
+                // folded row without relayout.
+                AnimatedContent(
+                    targetState = live,
+                    transitionSpec = { motion.swap() },
+                    label = "workLabel",
+                    modifier = Modifier.weight(1f, fill = false),
+                ) { isLive ->
+                    if (isLive) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.steppedShimmer(),
+                        ) {
+                            Text(
+                                // No turn start (e.g. a remote turn we
+                                // never saw the prompt for) → no elapsed;
+                                // "0:00" would freeze.
+                                if (startedAt > 0L) "工作中 · " else "工作中",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = cs.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (startedAt > 0L) {
+                                LiveElapsedText(
+                                    startedAtMs = startedAt,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            if (liveSteps) {
+                                Text(
+                                    " · 第 ",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                                RollingNumber(
+                                    value = items.size.toLong(),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                )
+                                Text(
+                                    " 步",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = cs.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    } else {
                         Text(
-                            // No turn start (e.g. a remote turn we never saw
-                            // the prompt for) → no elapsed; "0:00" would freeze.
-                            if (startedAt > 0L) "工作中 · " else "工作中",
+                            // t3code "Worked for Xs · N steps".
+                            timing?.durationSec?.let {
+                                workDurationLabel(
+                                    it,
+                                    continued = turn.user?.steered == true,
+                                ) + if (items.isNotEmpty()) {
+                                    " · ${items.size} 步"
+                                } else {
+                                    ""
+                                }
+                            } ?: "查看过程 · ${items.size} 步",
                             style = MaterialTheme.typography.labelLarge,
                             color = cs.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (startedAt > 0L) {
-                            LiveElapsedText(
-                                startedAtMs = startedAt,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = cs.onSurfaceVariant,
-                            )
-                        }
                     }
-                } else {
-                    Text(
-                        // t3code "Worked for Xs · N steps" — both when known.
-                        timing?.durationSec?.let {
-                            workDurationLabel(it, continued = turn.user?.steered == true) +
-                                if (items.isNotEmpty()) " · ${items.size} 步" else ""
-                        } ?: "查看过程 · ${items.size} 步",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = cs.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
                 }
                 if (failed > 0) {
                     Text(
@@ -724,10 +962,16 @@ private fun WorkRow(
                 TurnDiffStatPill(diffAdd = diffAdd, diffDel = diffDel, onClick = onShowDiff)
             }
         }
+        // T4.3: a brand-new live turn has no steps yet — the shimmer sits
+        // under the header until the first step/body row lands.
+        if (liveSteps && awaitingFirst) {
+            ThinkingShimmerRow()
+        }
         // Settle edge fades the activity line out instead of popping the
         // row's height (same token timing as every other swap here).
+        // In live-steps mode the per-step rows carry activity instead.
         AnimatedVisibility(
-            visible = live && currentStep != null,
+            visible = !liveSteps && live && currentStep != null,
             enter = fadeIn(tween(FADE_IN_MS)),
             exit = fadeOut(tween(FADE_OUT_MS)),
         ) {
@@ -756,7 +1000,7 @@ private fun WorkRow(
             }
         }
         AnimatedVisibility(
-            visible = expanded,
+            visible = expanded && !liveSteps,
             enter = expandVertically(tween(DISCLOSURE_MS)) +
                 fadeIn(tween(FADE_IN_MS)),
             exit = shrinkVertically(tween(DISCLOSURE_MS)) +

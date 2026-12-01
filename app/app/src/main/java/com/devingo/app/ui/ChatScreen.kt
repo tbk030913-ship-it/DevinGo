@@ -157,6 +157,19 @@ fun ChatScreen(
     // T3.8: keyed by the turn's replay-stable user-text key — item ids
     // regenerate on a session/load replay and used to drop every expansion.
     val expandedWork = remember(ui.sessionId) { mutableStateMapOf<String, Boolean>() }
+    // T4.3: live turns whose step detail the user opened — on settle the
+    // turn folds into an already-expanded WorkLogColumn.
+    val liveDetailExpanded = remember(ui.sessionId) {
+        mutableStateMapOf<Long, Boolean>()
+    }
+    LaunchedEffect(ui.running) {
+        if (!ui.running && liveDetailExpanded.isNotEmpty()) {
+            liveDetailExpanded.keys.toList().forEach { key ->
+                model.turnByKey[key]?.let { expandedWork[it.stableKey] = true }
+            }
+            liveDetailExpanded.clear()
+        }
+    }
     // A7.4: the capsule opens the list sheet; a work-log/capsule row opens
     // the agent's detail sheet. Both keyed by session — a switch drops them.
     var subagentListOpen by remember(ui.sessionId) { mutableStateOf(false) }
@@ -344,6 +357,22 @@ fun ChatScreen(
                     queued = queuedPrompts,
                     onToggleWork = { key ->
                         expandedWork[key] = expandedWork[key] != true
+                    },
+                    // T4.2: live-turn step view options — written straight
+                    // to the session-keyed flow the store's model combine
+                    // reads; the rebuild reflects it without a VM hop.
+                    onToggleLiveSteps = { key ->
+                        LiveTurnViewOptions.toggleCollapsed(
+                            ui.sessionId.orEmpty(), key,
+                        )
+                    },
+                    onShowAllLiveSteps = { key ->
+                        LiveTurnViewOptions.showAll(
+                            ui.sessionId.orEmpty(), key,
+                        )
+                    },
+                    onLiveDetailExpanded = { key ->
+                        liveDetailExpanded[key] = true
                     },
                     // N6.1: diff pills + DiffCard's 全屏审查 open the native
                     // review sheet scoped to that turn/file.

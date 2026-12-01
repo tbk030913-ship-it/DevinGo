@@ -2,14 +2,8 @@ package com.devingo.app.ui
 
 import android.content.ClipData
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,10 +12,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -34,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.SnapshotStateMap
@@ -126,9 +118,10 @@ internal fun WorkLogColumn(
         entries.any { it is WorkEntry.Step && it.item.diffs.isNotEmpty() }
     }
     val relaxed = hasDiffs || expandedDetails.values.any { it }
+    val motion = LocalMotion.current
     val maxH by animateDpAsState(
         targetValue = if (relaxed) WORK_LOG_RELAXED_H else WORK_LOG_MAX_H,
-        animationSpec = tween(200),
+        animationSpec = motion.fast(),
         label = "workLogMaxH",
     )
 
@@ -160,9 +153,10 @@ internal fun WorkLogColumn(
     // Follow the tail: re-evaluated live while the user scrolls (>FOLLOW_SLACK
     // off the bottom pauses follow, parking back at the bottom resumes it);
     // content growth without a scroll in flight leaves the flag alone.
-    // Initial false — t3code opens the group at the top (reading order);
-    // follow only engages once the user reaches the bottom.
-    var stickToEnd by remember { mutableStateOf(false) }
+    // T4.3: initial = live — t3code's RUNNING work group opens pinned to the
+    // tail so new steps are visible (thread-work-log.tsx ~442, 725); a
+    // settled log still opens at the top in reading order.
+    var stickToEnd by remember { mutableStateOf(live) }
     LaunchedEffect(scroll) {
         snapshotFlow {
             Triple(scroll.value, scroll.maxValue, scroll.isScrollInProgress)
@@ -210,43 +204,13 @@ internal fun WorkLogColumn(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             entries.forEach { entry ->
-                when (entry) {
-                    is WorkEntry.Step -> when (entry.item.kind) {
-                        Kind.Thought -> ThoughtLogRow(
-                            item = entry.item,
-                            expanded = expandedDetails[entry.item.id] == true,
-                            onToggleExpand = {
-                                expandedDetails[entry.item.id] =
-                                    expandedDetails[entry.item.id] != true
-                            },
-                        )
-                        Kind.Tool -> ToolLogRow(
-                            item = entry.item,
-                            expanded = expandedDetails[entry.item.id] == true,
-                            onToggleExpand = {
-                                expandedDetails[entry.item.id] =
-                                    expandedDetails[entry.item.id] != true
-                            },
-                            onReviewDiff = onReviewDiff,
-                        )
-                        // A7.2: elicitation answers the user submitted —
-                        // t3code's QuestionAnswerHistory row in the work log.
-                        Kind.Answered -> AnsweredLogRow(
-                            item = entry.item,
-                            expanded = expandedDetails[entry.item.id] == true,
-                            onToggleExpand = {
-                                expandedDetails[entry.item.id] =
-                                    expandedDetails[entry.item.id] != true
-                            },
-                        )
-                        else -> Unit
-                    }
-                    is WorkEntry.ToolGroup -> ToolGroupRow(
-                        group = entry,
-                        expandedDetails = expandedDetails,
-                        onReviewDiff = onReviewDiff,
-                    )
-                }
+                WorkStepRow(
+                    entry = entry,
+                    live = live,
+                    newest = false,
+                    expandedDetails = expandedDetails,
+                    onReviewDiff = onReviewDiff,
+                )
             }
             if (entries.isEmpty()) {
                 Text(
@@ -287,24 +251,94 @@ internal fun WorkLogColumn(
     }
 }
 
-/** Collapsed "思考 · <40 chars>" row; expands to a scrollable thought body. */
+/**
+ * One work-log step, live or settled (T4.3): the running turn's per-step
+ * Lazy rows and a settled turn's [WorkLogColumn] share this renderer so
+ * both look identical. [expandedDetails] keys per-item expansion — a live
+ * row gets a rememberSaveable map of its own (survives scroll-off),
+ * [WorkLogColumn] passes its column-level map (drives the relaxed height
+ * cap). [onDetailExpanded] fires once when a detail opens so the caller
+ * can keep the turn open once it settles.
+ */
+@Composable
+internal fun WorkStepRow(
+    entry: WorkEntry,
+    live: Boolean,
+    /** True on the chronologically last step only — the live thought
+     *  preview and the liveness shimmer hang off it. */
+    newest: Boolean,
+    modifier: Modifier = Modifier,
+    expandedDetails: SnapshotStateMap<Long, Boolean> =
+        rememberSaveable { mutableStateMapOf<Long, Boolean>() },
+    onReviewDiff: (String) -> Unit = {},
+    onDetailExpanded: () -> Unit = {},
+) {
+    fun toggle(id: Long) {
+        val next = expandedDetails[id] != true
+        expandedDetails[id] = next
+        if (next) onDetailExpanded()
+    }
+    Box(modifier) {
+        when (entry) {
+            is WorkEntry.Step -> when (entry.item.kind) {
+                Kind.Thought -> ThoughtLogRow(
+                    item = entry.item,
+                    expanded = expandedDetails[entry.item.id] == true,
+                    onToggleExpand = { toggle(entry.item.id) },
+                    // T4.3: live thoughts fold to one line — only the
+                    // newest shows the single-line preview + shimmer.
+                    showPreview = !live || newest,
+                    active = live && newest,
+                )
+                Kind.Tool -> ToolLogRow(
+                    item = entry.item,
+                    expanded = expandedDetails[entry.item.id] == true,
+                    onToggleExpand = { toggle(entry.item.id) },
+                    onReviewDiff = onReviewDiff,
+                    onDetailExpanded = onDetailExpanded,
+                )
+                // A7.2: elicitation answers the user submitted — t3code's
+                // QuestionAnswerHistory row in the work log.
+                Kind.Answered -> AnsweredLogRow(
+                    item = entry.item,
+                    expanded = expandedDetails[entry.item.id] == true,
+                    onToggleExpand = { toggle(entry.item.id) },
+                )
+                else -> Unit
+            }
+            is WorkEntry.ToolGroup -> ToolGroupRow(
+                group = entry,
+                expandedDetails = expandedDetails,
+                onReviewDiff = onReviewDiff,
+                onDetailExpanded = onDetailExpanded,
+            )
+        }
+    }
+}
+
+/** Collapsed "思考" row; expands to a scrollable thought body. */
 @Composable
 private fun ThoughtLogRow(
     item: ChatItem,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
+    /** A single-line preview under the title — live turns only preview
+     *  the newest thought. */
+    showPreview: Boolean = true,
+    /** Newest live thought — the title sweeps the stepped shimmer. */
+    active: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
     val rot by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(200),
+        animationSpec = motion.fast(),
         label = "thoughtChevron",
     )
     val preview = remember(item.text) {
-        val p = item.text.replace(Regex("\\s+"), " ").trim()
-        if (p.length > 40) p.take(40) + "…" else p
+        item.text.replace(Regex("\\s+"), " ").trim()
     }
-    Column(Modifier.animateContentSize()) {
+    Column {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -313,12 +347,14 @@ private fun ThoughtLogRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                if (preview.isEmpty()) "思考" else "思考 · $preview",
+                "思考",
                 style = MaterialTheme.typography.bodyMedium,
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (active) Modifier.steppedShimmer() else Modifier),
             )
             Icon(
                 HugeIcons.ChevronRight, null,
@@ -328,10 +364,28 @@ private fun ThoughtLogRow(
                 tint = cs.onSurfaceVariant,
             )
         }
+        // Preview collapses while the body expands — both on motion tokens,
+        // no animateContentSize wrapper (M2: no nested size animations).
+        AnimatedVisibility(
+            visible = showPreview && preview.isNotEmpty() && !expanded,
+            enter = motion.expandIn(),
+            exit = motion.collapseOut(),
+        ) {
+            Text(
+                preview,
+                style = MaterialTheme.typography.bodyMedium,
+                color = cs.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .padding(bottom = 8.dp)
+                    .then(if (active) Modifier.steppedShimmer() else Modifier),
+            )
+        }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = motion.expandIn(),
+            exit = motion.collapseOut(),
         ) {
             // t3code ThreadReasoningGroup: the body scrolls inside a capped
             // box; the bottom edge fade tracks remaining scroll distance
@@ -390,13 +444,14 @@ private fun AnsweredLogRow(
     onToggleExpand: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
     val detail = item.detail?.takeIf { it.isNotBlank() }
     val rot by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(200),
+        animationSpec = motion.fast(),
         label = "answeredChevron",
     )
-    Column(Modifier.animateContentSize()) {
+    Column {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -431,8 +486,8 @@ private fun AnsweredLogRow(
         if (detail != null) {
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
+                enter = motion.expandIn(),
+                exit = motion.collapseOut(),
             ) {
                 Text(
                     detail,
@@ -463,8 +518,12 @@ private fun ToolLogRow(
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onReviewDiff: (String) -> Unit,
+    /** Fires when the user opens any detail inside this row (T4.3 —
+     *  the settle handler keeps such turns expanded). */
+    onDetailExpanded: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
+    val motion = LocalMotion.current
     // T4.1: pending counts as active too — a tool can jump pending →
     // completed without ever reporting in_progress.
     val running = item.isActiveTool()
@@ -486,7 +545,7 @@ private fun ToolLogRow(
             detail?.let { stripAnsi(foldCarriageReturn(it)) },
         ).joinToString("\n")
     }
-    Column(Modifier.animateContentSize()) {
+    Column {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -516,7 +575,11 @@ private fun ToolLogRow(
                 color = cs.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                // T4.3: an active step's title sweeps the shimmer beside
+                // the trailing spinner.
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (running) Modifier.steppedShimmer() else Modifier),
             )
             if (copied) {
                 Text(
@@ -537,12 +600,15 @@ private fun ToolLogRow(
                     tint = cs.error,
                 )
                 hasDetail -> {
+                    // Right-pointing base + 0→90° + fast() — the unified
+                    // disclosure chevron (D/M23).
                     val rot by animateFloatAsState(
-                        if (expanded) 180f else 0f,
+                        targetValue = if (expanded) 90f else 0f,
+                        animationSpec = motion.fast(),
                         label = "toolChevron",
                     )
                     Icon(
-                        Icons.Filled.KeyboardArrowDown, null,
+                        HugeIcons.ChevronRight, null,
                         modifier = Modifier
                             .size(14.dp)
                             .rotate(rot),
@@ -554,8 +620,8 @@ private fun ToolLogRow(
         if (hasDetail) {
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut(),
+                enter = motion.expandIn(),
+                exit = motion.collapseOut(),
             ) {
                 if (item.toolKind == "execute") {
                     CommandOutputBox(item = item, detail = detail)
@@ -595,6 +661,7 @@ private fun ToolLogRow(
                         diff = diff,
                         memoKey = item.id,
                         onReview = { onReviewDiff(diff.path) },
+                        onBodyExpand = onDetailExpanded,
                     )
                 }
             }
@@ -747,22 +814,28 @@ private fun ToolGroupRow(
     group: WorkEntry.ToolGroup,
     expandedDetails: SnapshotStateMap<Long, Boolean>,
     onReviewDiff: (String) -> Unit,
+    onDetailExpanded: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
-    var expanded by remember(group.key) { mutableStateOf(false) }
+    val motion = LocalMotion.current
+    // T4.3: saveable — a live group's fold survives scroll-off.
+    var expanded by rememberSaveable(group.key) { mutableStateOf(false) }
     val running = group.items.last().isActiveTool()
     val rot by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(200),
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = motion.fast(),
         label = "groupChevron",
     )
-    Column(Modifier.animateContentSize()) {
+    Column {
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 40.dp)
                 .clip(RoundedCornerShape(6.dp))
-                .clickable { expanded = !expanded },
+                .clickable {
+                    expanded = !expanded
+                    if (expanded) onDetailExpanded()
+                },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -786,7 +859,7 @@ private fun ToolGroupRow(
                 )
             }
             Icon(
-                Icons.Filled.KeyboardArrowDown, null,
+                HugeIcons.ChevronRight, null,
                 modifier = Modifier
                     .size(14.dp)
                     .rotate(rot),
@@ -795,8 +868,8 @@ private fun ToolGroupRow(
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            enter = motion.expandIn(),
+            exit = motion.collapseOut(),
         ) {
             Column(
                 Modifier.padding(start = 10.dp),
@@ -807,8 +880,9 @@ private fun ToolGroupRow(
                         item = member,
                         expanded = expandedDetails[member.id] == true,
                         onToggleExpand = {
-                            expandedDetails[member.id] =
-                                expandedDetails[member.id] != true
+                            val next = expandedDetails[member.id] != true
+                            expandedDetails[member.id] = next
+                            if (next) onDetailExpanded()
                         },
                         onReviewDiff = onReviewDiff,
                     )
@@ -853,6 +927,8 @@ internal fun DiffCard(
     modifier: Modifier = Modifier,
     /** N6.1: 全屏审查 affordance — opens the review sheet on this file. */
     onReview: () -> Unit = {},
+    /** Fires when the user unfolds the card body (T4.3 settle-keep). */
+    onBodyExpand: () -> Unit = {},
 ) {
     val cs = MaterialTheme.colorScheme
     // C4/T3.2: stats were filled while the transcript model was built off
@@ -862,6 +938,17 @@ internal fun DiffCard(
     val removed = diff.removed
     val basename = diff.path.replace('\\', '/').substringAfterLast('/')
         .ifBlank { diff.path }
+
+    val motion = LocalMotion.current
+    // T4.3: the header folds the whole card — state keyed by the owning
+    // item id (memoKey) + file path so a live step row keeps it across
+    // scroll-off.
+    var collapsed by rememberSaveable(memoKey, diff.path) { mutableStateOf(false) }
+    val collapseRot by animateFloatAsState(
+        targetValue = if (collapsed) 0f else 90f,
+        animationSpec = motion.fast(),
+        label = "diffCollapse",
+    )
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -874,6 +961,11 @@ internal fun DiffCard(
                 Modifier
                     .fillMaxWidth()
                     .height(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        collapsed = !collapsed
+                        if (!collapsed) onBodyExpand()
+                    }
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -921,16 +1013,30 @@ internal fun DiffCard(
                         .padding(7.dp),
                     tint = cs.onSurfaceVariant,
                 )
-            }
-            if (tooLarge) {
-                Text(
-                    "文件较大，未显示差异",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = cs.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                Icon(
+                    HugeIcons.ChevronRight,
+                    contentDescription = if (collapsed) "展开差异" else "收起差异",
+                    modifier = Modifier
+                        .size(14.dp)
+                        .rotate(collapseRot),
+                    tint = cs.onSurfaceVariant,
                 )
-            } else {
-                DiffBody(diff, memoKey)
+            }
+            AnimatedVisibility(
+                visible = !collapsed,
+                enter = motion.expandIn(),
+                exit = motion.collapseOut(),
+            ) {
+                if (tooLarge) {
+                    Text(
+                        "文件较大，未显示差异",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                } else {
+                    DiffBody(diff, memoKey, onBodyExpand)
+                }
             }
         }
     }
@@ -938,7 +1044,11 @@ internal fun DiffCard(
 
 /** Collapsible hunked body: first 6 rows + fade, or up to 400 + remainder. */
 @Composable
-private fun DiffBody(diff: ToolDiff, memoKey: Long) {
+private fun DiffBody(
+    diff: ToolDiff,
+    memoKey: Long,
+    onBodyExpand: () -> Unit = {},
+) {
     val cs = MaterialTheme.colorScheme
     val rows by produceState<List<DiffRow>?>(
         initialValue = null,
@@ -964,7 +1074,9 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
         return
     }
     val display = remember(all) { hunkRows(all) }
-    var expanded by remember(memoKey, diff.path) { mutableStateOf(false) }
+    // T4.3: saveable — a live step row keeps the unfolded body across
+    // scroll-off (its Lazy key owns the state slot).
+    var expanded by rememberSaveable(memoKey, diff.path) { mutableStateOf(false) }
     val shown = if (expanded) {
         display.take(DIFF_EXPANDED_LINES)
     } else {
@@ -997,7 +1109,10 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
                 color = cs.onSurfaceVariant,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { expanded = true }
+                    .clickable {
+                        expanded = true
+                        onBodyExpand()
+                    }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
         } else if (hidden > 0) {
@@ -1011,7 +1126,11 @@ private fun DiffBody(diff: ToolDiff, memoKey: Long) {
     }
 }
 
-/** Mono line body with a fixed-width right-aligned number column. */
+/**
+ * Mono line body with a fixed-width right-aligned number column.
+ * T4.4: rows size themselves (wrap width under the horizontal scroll,
+ * fixed line height) — no IntrinsicSize pre-measure pass per row.
+ */
 @Composable
 private fun DiffLines(display: List<DiffDisplay>) {
     val cs = MaterialTheme.colorScheme
@@ -1030,25 +1149,30 @@ private fun DiffLines(display: List<DiffDisplay>) {
     val numStyle = monoText(
         MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
     )
+    val lineH = with(LocalDensity.current) { codeStyle.lineHeight.toDp() }
     Box(Modifier.horizontalScroll(rememberScrollState())) {
-        Column(Modifier.width(IntrinsicSize.Max)) {
+        Column {
             display.forEach { item ->
                 when (item) {
-                    is DiffDisplay.Separator -> Text(
-                        "⋯",
-                        style = numStyle,
-                        color = cs.outline,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 1.dp),
-                    )
+                    is DiffDisplay.Separator -> Row(
+                        Modifier.height(lineH),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Spacer(Modifier.width(2.dp + numWidth))
+                        Text(
+                            "⋯",
+                            style = numStyle,
+                            color = cs.outline,
+                            maxLines = 1,
+                        )
+                    }
                     is DiffDisplay.Line -> DiffCodeLine(
                         row = item.row,
                         cs = cs,
                         codeStyle = codeStyle,
                         numStyle = numStyle,
                         numWidth = numWidth,
+                        lineH = lineH,
                     )
                 }
             }
@@ -1063,20 +1187,27 @@ private fun DiffCodeLine(
     codeStyle: androidx.compose.ui.text.TextStyle,
     numStyle: androidx.compose.ui.text.TextStyle,
     numWidth: androidx.compose.ui.unit.Dp,
+    lineH: androidx.compose.ui.unit.Dp,
 ) {
     val (bg, bar) = when (row.kind) {
         DiffKind.ADD -> DevinGoColors.diffAdd.copy(alpha = 0.12f) to DevinGoColors.diffAdd
         DiffKind.DEL -> DevinGoColors.diffRemove.copy(alpha = 0.10f) to DevinGoColors.diffRemove
         DiffKind.CONTEXT -> Color.Transparent to Color.Transparent
     }
-    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-        // 2dp kind bar keeps the number column aligned on context rows.
-        Box(
-            Modifier
-                .width(2.dp)
-                .fillMaxHeight()
-                .background(bar),
-        )
+    // The 2dp kind bar paints behind the number column — drawn at layout
+    // time so no fillMaxHeight/intrinsic pass is needed.
+    Row(
+        Modifier
+            .heightIn(min = lineH)
+            .drawBehind {
+                drawRect(
+                    color = bar,
+                    topLeft = Offset.Zero,
+                    size = Size(2.dp.toPx(), size.height),
+                )
+            }
+            .padding(start = 2.dp),
+    ) {
         Text(
             when (row.kind) {
                 DiffKind.DEL -> row.oldNo.takeIf { it > 0 }?.toString().orEmpty()
