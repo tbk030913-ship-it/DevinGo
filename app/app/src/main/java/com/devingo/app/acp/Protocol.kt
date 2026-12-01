@@ -311,6 +311,12 @@ data class AttachResult(
     val needLoad: Boolean = false,
     /** Hub-side truth: a turn is believed in flight right now. */
     val running: Boolean = false,
+    /**
+     * Unix-ms wall-clock of the hub's running 0→1 edge for the in-flight
+     * turn (C1) — present only while [running]. Optional on the wire:
+     * old bridges omit it and the app falls back to local timing.
+     */
+    val turnStartedAt: Long? = null,
     /** Journal high-water mark at attach time — replay frames carry `_seq`s
      * up to here; anything above is live. */
     val lastSeq: Long = 0,

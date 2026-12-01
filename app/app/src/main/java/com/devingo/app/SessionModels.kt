@@ -59,6 +59,12 @@ data class UiState(
     val cancelling: Boolean = false,
     /** Whole-turn start in wall-clock ms; preserved across steered continuations. */
     val activeTurnStartMs: Long = 0,
+    /**
+     * The hub's `turnStartedAt` for the in-flight turn (C1) — the turn's
+     * real 0→1 wall-clock on the bridge. 0 on old bridges or while idle;
+     * the live-activity chronometer prefers it over local timing.
+     */
+    val turnStartedAtMs: Long = 0,
     /** True while `authenticate` is in flight — the browser is waiting on the PC. */
     val awaitingBrowserLogin: Boolean = false,
     /** True while the auto-reconnect loop is retrying a dropped socket. */
@@ -398,6 +404,13 @@ data class SessionUi(
     val cancelling: Boolean = false,
     /** Whole-turn start in wall-clock ms; preserved across steered continuations. */
     val activeTurnStartMs: Long = 0,
+    /**
+     * The hub's `turnStartedAt` for the in-flight turn (C1), mirrored for
+     * the live-activity pipeline. 0 on old bridges or while idle —
+     * [activeTurnStartMs] is the effective (hub-preferred, else local)
+     * start the UI timers already show.
+     */
+    val turnStartedAtMs: Long = 0,
     /** The store is subscribed at the gateway — false while attaching and
      *  after a failed attach/subscription loss on a still-live socket. */
     val attached: Boolean = false,

@@ -61,6 +61,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,6 +75,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -150,6 +152,9 @@ class ConnectionManager private constructor(private val app: Application) {
         private const val TAILNET_RETRY_PROBE_MS = 6_000L
         /** Transcript cache writes ride a debounce — one save per quiet stretch. */
         private const val CACHE_SAVE_DEBOUNCE_MS = 5_000L
+
+        /** T6.7: volatile-only card updates (action/step churn) — 1/s per card. */
+        private const val LIVE_STEP_THROTTLE_MS = 1_000L
         /** Draft persistence is per keystroke-burst, not per keystroke. */
         private const val DRAFT_SAVE_DEBOUNCE_MS = 500L
         private const val TAG = "ConnectionManager"
@@ -776,7 +781,7 @@ class ConnectionManager private constructor(private val app: Application) {
                             "重置后的历史超出 bridge 可回放范围，请升级/重启 bridge 或手动重新加载会话",
                         )
                     }
-                    loadInto(store, r.running)
+                    loadInto(store, r.running, r.turnStartedAt)
                 } else {
                     store.markAttached(r)
                 }
@@ -818,11 +823,12 @@ class ConnectionManager private constructor(private val app: Application) {
     }
 
     /** `session/load` replay (journal no longer reaches back far enough).
-     *  [running] is the attach result's turn state — the load response
-     *  itself doesn't carry it. */
+     *  [running]/[turnStartedAtMs] are the attach result's hub-side turn
+     *  state — the load response itself doesn't carry it. */
     private suspend fun loadInto(
         store: SessionStore,
         running: Boolean,
+        turnStartedAtMs: Long? = null,
     ) {
         store.beginLoad()
         // Re-declare the session's spawn profile (W8.3): a hub-unknown sid
@@ -837,7 +843,7 @@ class ConnectionManager private constructor(private val app: Application) {
             agentType = profile,
             refusalFallback = prefs.refusalFallbackModel,
         )
-        store.finishLoad(r, running)
+        store.finishLoad(r, running, turnStartedAtMs)
     }
 
     private suspend fun createStore(sessionId: String, cwd: String): SessionStore {
@@ -1192,7 +1198,10 @@ class ConnectionManager private constructor(private val app: Application) {
 
     /** Track a store's live flags into the badge map for the drawer, and
      *  debounce-save its transcript so a later open renders instantly. */
-    @OptIn(kotlinx.coroutines.FlowPreview::class)
+    @OptIn(
+        kotlinx.coroutines.FlowPreview::class,
+        kotlinx.coroutines.ExperimentalCoroutinesApi::class,
+    )
     private fun watchStore(store: SessionStore) {
         storeWatchJobs[store.sessionId] = scope.launch {
             launch {
@@ -1275,27 +1284,56 @@ class ConnectionManager private constructor(private val app: Application) {
                 var wasRunning = false
                 var finished: LiveStatus.State? = null
                 var finishedAt = 0L
+                // A running turn watched die to a socket drop (not to a real
+                // end): on an old bridge without turnStartedAt, the preserved
+                // local start is still the best clock the next edge can use.
+                var droppedMidTurn = false
                 combine(
-                    store.ui,
+                    combine(store.ui, store.queuedPrompts) { u, q -> u to q.size },
                     store.transcript,
                     store.pendingPermission,
                     store.pendingElicitation,
                     _conn.map { Triple(it.reconnecting, it.phase, it.error) }
                         .distinctUntilChanged(),
-                ) { u, m, p, e, (reconnecting, connPhase, connError) ->
+                ) { (u, queued), m, p, e, (reconnecting, connPhase, connError) ->
                     if (u.running && !wasRunning) {
-                        turnStart = System.currentTimeMillis()
+                        // C1/T6.2: the hub's turnStartedAt is the real 0→1
+                        // wall-clock — it predates this observation and
+                        // survives reconnects. Without it, a turn that only
+                        // lost its socket mid-run keeps the local start.
+                        turnStart = u.turnStartedAtMs.takeIf { it > 0 }
+                            ?: if (droppedMidTurn) {
+                                turnStart
+                            } else {
+                                System.currentTimeMillis()
+                            }
                         finished = null
+                        droppedMidTurn = false
                     }
                     if (!u.running && wasRunning) {
-                        finished = if (connPhase == Phase.Error ||
-                            !connError.isNullOrBlank()
-                        ) {
-                            LiveStatus.State.Failed
+                        if (reconnecting) {
+                            // Disconnect artifact, not a turn end — no fake
+                            // Done card, and the local start stays put for
+                            // the (old-bridge) resuming turn.
+                            droppedMidTurn = true
                         } else {
-                            LiveStatus.State.Done
+                            finished = if (connPhase == Phase.Error ||
+                                !connError.isNullOrBlank()
+                            ) {
+                                LiveStatus.State.Failed
+                            } else {
+                                LiveStatus.State.Done
+                            }
+                            finishedAt = System.currentTimeMillis()
+                            droppedMidTurn = false
                         }
-                        finishedAt = System.currentTimeMillis()
+                    }
+                    if (u.attached && !reconnecting) {
+                        // The attach result has spoken: a dropped turn that
+                        // did not resume really ended during the outage —
+                        // its preserved local start must not leak into the
+                        // NEXT turn's rising edge.
+                        droppedMidTurn = false
                     }
                     wasRunning = u.running
                     // The card only lives for DONE_VISIBLE_MS; expiry is
@@ -1308,6 +1346,9 @@ class ConnectionManager private constructor(private val app: Application) {
                     val project = store.cwd
                         .substringAfterLast('/')
                         .substringAfterLast('\\')
+                    // C7: fold the transcript here (Default via flowOn below)
+                    // so deriveLiveStatus never scans the message list.
+                    val summary = liveSummaryOf(m, queued)
                     SessionStatus(
                         status = deriveLiveStatus(
                             ui = UiState(
@@ -1318,6 +1359,7 @@ class ConnectionManager private constructor(private val app: Application) {
                                 reconnecting = reconnecting,
                             ),
                             runningDetail = m.runningDetail,
+                            summary = summary,
                             pendingPermission = p,
                             pendingElicitation = e,
                             turnStartedAtMillis = turnStart,
@@ -1332,7 +1374,9 @@ class ConnectionManager private constructor(private val app: Application) {
                         finishedAtMillis = if (finished != null) finishedAt else 0L,
                     )
                 }
+                    .flowOn(Dispatchers.Default)
                     .distinctUntilChanged()
+                    .throttleVolatileEmissions(LIVE_STEP_THROTTLE_MS)
                     .collect { status ->
                         _sessionStatuses.update { it + (store.sessionId to status) }
                     }
@@ -1480,7 +1524,9 @@ class ConnectionManager private constructor(private val app: Application) {
         // is why the socket dropped, so it belongs on screen (B3).
         val detail = reason.ifBlank { "连接已断开" }
         dropDetail = detail
-        stores.values.forEach { it.onDisconnected(detail) }
+        // Conn state lands BEFORE the stores' running=false edges — the
+        // live-activity watcher must read that edge as a disconnect artifact
+        // (T6.2), not as the turn finishing (a false "已完成" card).
         if (lastHost.isBlank()) {
             _conn.update {
                 it.copy(
@@ -1491,8 +1537,17 @@ class ConnectionManager private constructor(private val app: Application) {
                     connected = false,
                 )
             }
+            stores.values.forEach { it.onDisconnected(detail) }
             return
         }
+        _conn.update {
+            it.copy(
+                reconnecting = true,
+                connected = false,
+                statusText = detail,
+            )
+        }
+        stores.values.forEach { it.onDisconnected(detail) }
         startReconnectLoop(detail, immediate = false)
     }
 
@@ -2145,3 +2200,45 @@ class ConnectionManager private constructor(private val app: Application) {
         return "$scheme://$h"
     }
 }
+
+/**
+ * T6.7: a turn's step/action churn may flash the live card several times a
+ * second. Updates that differ ONLY in volatile fields (current action, step
+ * count, diff numbers — the Working card's detail text IS the action) pass
+ * at most once per [minIntervalMs]; every real change (state, permission,
+ * plan, queue, title) goes through immediately. Latest wins, trailing emit.
+ */
+@kotlinx.coroutines.ExperimentalCoroutinesApi
+internal fun Flow<SessionStatus>.throttleVolatileEmissions(
+    minIntervalMs: Long,
+): Flow<SessionStatus> {
+    var lastEmitAt = 0L
+    var lastKey: SessionStatus? = null
+    return transformLatest { s ->
+        val key = s.throttleKey()
+        val now = System.currentTimeMillis()
+        val dueIn = minIntervalMs - (now - lastEmitAt)
+        if (key != lastKey || dueIn <= 0) {
+            lastKey = key
+            lastEmitAt = now
+            emit(s)
+        } else {
+            delay(dueIn)
+            lastKey = s.throttleKey()
+            lastEmitAt = System.currentTimeMillis()
+            emit(s)
+        }
+    }
+}
+
+/** The [throttleVolatileEmissions] comparison key: volatile fields masked. */
+private fun SessionStatus.throttleKey(): SessionStatus = copy(
+    status = status.copy(
+        detail = if (status.state == LiveStatus.State.Working) "" else status.detail,
+        action = null,
+        steps = 0,
+        filesChanged = 0,
+        added = 0,
+        removed = 0,
+    ),
+)

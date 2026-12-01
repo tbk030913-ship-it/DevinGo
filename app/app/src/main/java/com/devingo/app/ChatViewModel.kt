@@ -22,8 +22,10 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
@@ -79,6 +81,18 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * T6.5: the finished card's "查看改动" lands here from MainActivity —
+     * ChatScreen collects this and opens its review sheet for the bound
+     * session (`reviewRequest = ReviewRequest.Session()`).
+     */
+    private val _reviewOpenRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val reviewOpenRequests = _reviewOpenRequests.asSharedFlow()
+
+    fun requestReviewOpen() {
+        _reviewOpenRequests.tryEmit(Unit)
+    }
+
     private fun <T> bound(produce: SessionStore.() -> StateFlow<T>, initial: T): StateFlow<T> =
         cm.currentStore
             .flatMapLatest { it?.produce() ?: flowOf(initial) }
@@ -115,6 +129,7 @@ class ChatViewModel(
             running = sui.running,
             cancelling = sui.cancelling,
             activeTurnStartMs = sui.activeTurnStartMs,
+            turnStartedAtMs = sui.turnStartedAtMs,
             extraConfigOptions = sui.extraConfigOptions,
             revertSupported = conn.revertSupported,
             subagentSupported = conn.subagentSupported,

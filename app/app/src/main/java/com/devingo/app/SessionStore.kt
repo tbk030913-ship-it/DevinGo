@@ -451,6 +451,14 @@ class SessionStore(
     /** The hub-side prompt count's last broadcast/attach value — backs remoteTurn. */
     @Volatile private var hubTurnRunning = false
     /**
+     * The hub's `turnStartedAt`/`startedAt` for the in-flight turn (C1):
+     * unix-ms wall-clock of the running 0→1 edge, from the newest
+     * turn_running marker or attach/load result. 0 on old bridges and
+     * whenever the hub reports no in-flight turn — local turn timing is
+     * the fallback then (T6.2).
+     */
+    @Volatile private var hubTurnStartedAtMs = 0L
+    /**
      * A turn_running marker landed since the current attach/load began —
      * then it, not the attach-time snapshot, holds the live value. Scoped to
      * the attach window: markers are live-only, so one missed while the
@@ -775,7 +783,6 @@ class SessionStore(
                 remapTimingsOnCommit = true
             }
         }
-        attached = true
         liveSeqFloor = maxOf(liveSeqFloor, result.lastSeq)
         // noteSeq BEFORE stagedUntilSeq is set — a result at the cursor
         // must not trip the coverage check early.
@@ -786,11 +793,18 @@ class SessionStore(
         // as well would wedge running on past the job's end. A turn_running
         // marker that arrived inside the attach window is newer than this
         // snapshot, so don't regress hubTurnRunning from it.
-        if (!turnSignalSinceAttach) hubTurnRunning = result.running
+        if (!turnSignalSinceAttach) {
+            hubTurnRunning = result.running
+            hubTurnStartedAtMs = result.turnStartedAt ?: 0L
+        }
         remoteTurn = hubTurnRunning &&
             promptJob?.isActive != true && steerJob?.isActive != true
         if (remoteTurn) openTurnGate() else turnEnded = true
         refreshRunning()
+        // AFTER the turn state lands: the _ui emission carrying attached=true
+        // is the live-activity watcher's "attach settled" observation — a
+        // resuming turn must already read running=true by then (T6.2).
+        attached = true
         if (!_ui.value.running && canDrain()) drainQueue()
         // The hub answers attach BEFORE streaming the backlog: keep the
         // staged copy until the cursor's frames have all landed; the watchdog
@@ -1057,8 +1071,14 @@ class SessionStore(
     /** `session/load` finished: timings remapped, staged copy committed.
      *  [running] is the attach result's hub-side turn state — the needLoad
      *  path is the only attach that doesn't pass through [markAttached],
-     *  so without it a running turn would wait for the next live frame. */
-    fun finishLoad(result: SessionNewResult, running: Boolean) {
+     *  so without it a running turn would wait for the next live frame.
+     *  [turnStartedAtMs] is the attach result's C1 turn start (null on old
+     *  bridges). */
+    fun finishLoad(
+        result: SessionNewResult,
+        running: Boolean,
+        turnStartedAtMs: Long? = null,
+    ) {
         remapLoadTimings()
         commitStaged()
         // A successful session/load replay is itself a whole-transcript
@@ -1066,16 +1086,20 @@ class SessionStore(
         // replacement — not a journal epoch reset — is what clears the need.
         clearResetReplayPending()
         replaying = false
-        attached = true
         // Same own-job exclusion as markAttached — the count is hub-side
         // and includes our in-flight prompts. A marker that landed mid-load
         // already holds the live value — reseeding from the attach-time
         // snapshot would regress it.
-        if (!turnSignalSinceAttach) hubTurnRunning = running
+        if (!turnSignalSinceAttach) {
+            hubTurnRunning = running
+            hubTurnStartedAtMs = turnStartedAtMs ?: 0L
+        }
         remoteTurn = hubTurnRunning &&
             promptJob?.isActive != true && steerJob?.isActive != true
         if (remoteTurn) openTurnGate() else turnEnded = true
         refreshRunning()
+        // After the turn state, same ordering contract as markAttached (T6.2).
+        attached = true
         if (!_ui.value.running && canDrain()) drainQueue()
         // Replay frames still landing past the response are history — pin the
         // live floor at the cursor so they can't masquerade as a live turn.
@@ -1152,18 +1176,22 @@ class SessionStore(
      * (ours or a peer's); false = none. A true edge opens the gate so the
      * turn's frames stream as live; a false edge is a hard end — from then
      * on only another true (or our own job start) may relight running.
+     * [startedAt] is the marker's C1 turn-start timestamp (null on old
+     * bridges) — adopted so reconnect timing continues from the real start.
      */
-    private fun onTurnRunningSignal(running: Boolean) {
+    private fun onTurnRunningSignal(running: Boolean, startedAt: Long?) {
         turnSignalSeen = true
         turnSignalSinceAttach = true
         hubTurnRunning = running
         if (running) {
             forcedEnd = false
+            if (startedAt != null && startedAt > 0) hubTurnStartedAtMs = startedAt
             openTurnGate()
             if (promptJob?.isActive != true && steerJob?.isActive != true) {
                 remoteTurn = true
             }
         } else {
+            hubTurnStartedAtMs = 0L
             // The signal IS the authoritative end — it reaches us before the
             // prompt's response frame, so RemoteTurnEnd would read remoteTurn
             // already cleared. A peer turn we watched gets its heads-up here.
@@ -1224,7 +1252,7 @@ class SessionStore(
             }
             is AcpEvent.TurnRunning -> {
                 if (!isLive(seq)) return
-                onTurnRunningSignal(ev.running)
+                onTurnRunningSignal(ev.running, ev.startedAt)
             }
             is AcpEvent.RemoteTurnEnd -> {
                 if (!isLive(seq)) return
@@ -1455,6 +1483,10 @@ class SessionStore(
         clearSecrets()
         remoteTurn = false
         hubTurnRunning = false
+        // The hub's turn start is unknown across the outage — the re-attach
+        // reseeds it; keeping a stale value would mis-time a turn that
+        // actually ended while we were away.
+        hubTurnStartedAtMs = 0L
         // A shimmering divider must not hang through the outage — mark it
         // failed; a replayed completion on re-attach heals the same item.
         compactionAfterPending = false
@@ -2620,6 +2652,7 @@ class SessionStore(
                 forcedEnd = true
                 remoteTurn = false
                 hubTurnRunning = false
+                hubTurnStartedAtMs = 0L
                 _ui.update { it.copy(cancelling = false) }
                 stuck.forEach { it.cancel() }
                 append(Kind.System, "已强制结束本轮，等待 Devin 确认")
@@ -3785,14 +3818,26 @@ class SessionStore(
         val running = remoteTurn || promptJob?.isActive == true ||
             steerJob?.isActive == true
         val was = _ui.value.running
-        if (running == was) return
+        if (running == was) {
+            // The hub's turnStartedAt can still land without an edge —
+            // an attach/marker arriving while the turn was already believed
+            // live. Keep the mirror current so the live-activity chronometer
+            // sees the real start, not the local approximation.
+            val mirror = if (running) hubTurnStartedAtMs else 0L
+            if (_ui.value.turnStartedAtMs != mirror) {
+                _ui.update { it.copy(turnStartedAtMs = mirror) }
+            }
+            return
+        }
         if (running) {
             // A steer adds another user segment without an idle edge — this
             // start therefore remains the whole turn's start, not the newest
             // segment's. Recompute only on a genuine idle→running edge.
+            // The hub's turnStartedAt (C1) wins when present: it survives
+            // reconnects and predates this app's observation of the turn.
             val lastUserId = currentMessages.lastOrNull { it.kind == Kind.User }?.id
-            activeTurnStartMs = lastUserId
-                ?.let { _turnTimes.value[it]?.start }
+            activeTurnStartMs = hubTurnStartedAtMs.takeIf { it > 0 }
+                ?: lastUserId?.let { _turnTimes.value[it]?.start }
                 ?: System.currentTimeMillis()
         } else {
             // Falling edge: stamp the end time on the latest user's turn.
@@ -3810,9 +3855,18 @@ class SessionStore(
             // The cancel button re-arms on the real falling edge, before the
             // next queued prompt makes running true again in the same frame.
             if (running) {
-                it.copy(running = true, activeTurnStartMs = activeTurnStartMs)
+                it.copy(
+                    running = true,
+                    activeTurnStartMs = activeTurnStartMs,
+                    turnStartedAtMs = hubTurnStartedAtMs,
+                )
             } else {
-                it.copy(running = false, cancelling = false, activeTurnStartMs = 0)
+                it.copy(
+                    running = false,
+                    cancelling = false,
+                    activeTurnStartMs = 0,
+                    turnStartedAtMs = 0,
+                )
             }
         }
         // The turn that just ended may have been a REMOTE one — there's no

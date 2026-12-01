@@ -173,6 +173,12 @@ interface AcpEvent {
      */
     data class TurnRunning(
         val running: Boolean,
+        /**
+         * Unix-ms wall-clock of the hub's running 0→1 edge (C1) — only
+         * present on `running == true` frames from a new bridge; null on
+         * old bridges, where the app falls back to local turn timing.
+         */
+        val startedAt: Long? = null,
     ) : AcpEvent
     /**
      * `elicitation/complete` as a notification — the agent closed the
@@ -1290,6 +1296,7 @@ open class AcpClient(
                 sessionId, seq,
                 AcpEvent.TurnRunning(
                     (p["running"] as? JsonPrimitive)?.textOrNull == "true",
+                    (p["startedAt"] as? JsonPrimitive)?.longOrNull,
                 ),
             )
             AcpMethods.ELICITATION_COMPLETE, AcpMethods.SESSION_ELICITATION_COMPLETE -> {
