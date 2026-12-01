@@ -87,3 +87,4 @@
 2026-11-25 00:29 | v0.2.3 发版：转录活动行可见化+动效统一+Stop 置灰+cancel 幂等，bridge needLoad 补 running
 2026-11-25 08:42 | 安装并连接 Tutti Computer 0.2.141 至目标账号，computerId=1c8cf06b-ab66-53e2-b9d8-1a0b19a40d0b，overallStatus=ready
 2026-11-25 03:42 | v0.2.4 批0：wedge/LAZY/turnSignalSinceAttach/config 回写基线修复 + Motion 基础编译修正，新增 SessionStoreTestHarness 与 4 项基线单测；debug/release Kotlin 编译与 testDebugUnitTest 绿
+2026-12-01 10:55 | v0.2.4 批4 E：live 轮次展开为 WorkHeader+时间交错步骤行（40步折叠/紧凑切换/settle保持展开），WorkLog 动效 token 化与去 IntrinsicSize；24 单测全绿
