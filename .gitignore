@@ -24,6 +24,9 @@ nul
 .codegraph/
 .playwright-mcp/
 
+# Local reference clones (research material, not project code)
+.research/
+
 # OS
 .DS_Store
 Thumbs.db

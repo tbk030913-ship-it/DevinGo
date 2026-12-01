@@ -87,3 +87,8 @@
 2026-11-25 00:29 | v0.2.3 发版：转录活动行可见化+动效统一+Stop 置灰+cancel 幂等，bridge needLoad 补 running
 2026-11-25 08:42 | 安装并连接 Tutti Computer 0.2.141 至目标账号，computerId=1c8cf06b-ab66-53e2-b9d8-1a0b19a40d0b，overallStatus=ready
 2026-11-25 03:42 | v0.2.4 批0：wedge/LAZY/turnSignalSinceAttach/config 回写基线修复 + Motion 基础编译修正，新增 SessionStoreTestHarness 与 4 项基线单测；debug/release Kotlin 编译与 testDebugUnitTest 绿
+2026-11-25 12:00 | 修复 codegraph prompt-hook 超时：.research 移入 gitignore，重建索引（DB 2.6GB→20MB），hook 61s+→1s
+2026-12-01 10:06 | v0.2.4 阶段1：A/B/C/D 合并完成，回放/reset/attach 边界修正，独立复审与 Go/Gradle 验证绿，MuMu reset/load/权限/cancel 手测通过
+2026-12-01 10:40 | v0.2.4 阶段2暂停：E/F 已派发但未完成，保留两个 worktree 的 WIP；结束 Gradle/Kotlin 构建进程并清理槽位，快照见 STAGE2_PAUSE.md
+2026-12-01 10:57 | v0.2.4 阶段2暂停收尾：E/F 子代理均自然完成且 worktree 干净，尚未合并；E 误含 progress.txt 提交待剔除；测试进程已清理
+2026-12-01 14:35 | v0.2.4 阶段2交接：E/F 分支与阶段2暂停快照已准备提交推送，待新会话合并验证
