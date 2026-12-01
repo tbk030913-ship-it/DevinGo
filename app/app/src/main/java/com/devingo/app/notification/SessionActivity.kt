@@ -72,7 +72,8 @@ internal fun aggregateActivity(
                     activityLineKey(i),
                     "${entry.value.phase.status}\t" +
                         "${entry.value.status.title.sanitize()}\t" +
-                        entry.value.project.sanitize(),
+                        "${entry.value.project.sanitize()}\t" +
+                        rowMeta(entry.value.status).sanitize(),
                 )
             }
             put(KEY_PHASE, rows.first().value.phase.key)
@@ -131,5 +132,24 @@ private fun rank(phase: ActivityPhase): Int = when {
     else -> 4
 }
 
-/** Tab/newline would corrupt the "status\ttitle\tproject" line encoding. */
+/** Tab/newline would corrupt the "status\ttitle\tproject\tmeta" line encoding. */
 private fun String.sanitize() = replace('\t', ' ').replace('\n', ' ')
+
+/**
+ * T6.6: the row's fourth field — "action · 第 N 步 · 3/7" for a running
+ * session; empty for states with nothing running to report.
+ */
+private fun rowMeta(status: LiveStatus): String = when (status.state) {
+    LiveStatus.State.Working -> listOfNotNull(
+        status.action,
+        if (status.steps > 0) "第 ${status.steps} 步" else null,
+        if (status.planTotal > 0) "${status.planDone}/${status.planTotal}" else null,
+    ).joinToString(" · ")
+    LiveStatus.State.Done ->
+        if (status.filesChanged > 0) {
+            "${status.filesChanged} 个文件 +${status.added} −${status.removed}"
+        } else {
+            ""
+        }
+    else -> ""
+}

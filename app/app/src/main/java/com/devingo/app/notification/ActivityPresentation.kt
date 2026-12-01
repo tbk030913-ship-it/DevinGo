@@ -14,7 +14,7 @@ import com.devingo.app.R
 /**
  * Multi-session aggregate card, ported from t3code's t3-agent-notifications
  * (AgentActivityPresentation.kt, MIT). Rows arrive as relay-shaped string
- * extras — `activity_line_N` = "status\ttitle\tproject" — so a service
+ * extras — `activity_line_N` = "status\ttitle\tproject\tmeta" — so a service
  * restart rebuilds the identical card without the session stores.
  */
 internal const val ACTIVITY_MAX_ROWS = 5
@@ -34,7 +34,13 @@ internal val ACTIVITY_DATA_KEYS = listOf(
     KEY_ACTIVE_COUNT, KEY_ATTENTION_COUNT, KEY_FAILED_COUNT, KEY_THREAD_COUNT,
 )
 
-internal data class ActivityRow(val status: String, val title: String, val project: String)
+internal data class ActivityRow(
+    val status: String,
+    val title: String,
+    val project: String,
+    /** T6.6: "action · 第 N 步 · 3/7" — dimmed after the project tail. */
+    val meta: String = "",
+)
 
 internal enum class ActivityPhase(
     /** Row label — also the status string encoded in `activity_line_N`. */
@@ -76,11 +82,18 @@ internal enum class ActivityPhase(
 /** Row order is fixed at build time; the renderer never reorders it. */
 internal fun activityRows(data: Map<String, String>): List<ActivityRow> =
     (0 until ACTIVITY_MAX_ROWS).mapNotNull {
-        val parts = data[activityLineKey(it)]?.split('\t', limit = 3) ?: return@mapNotNull null
-        if (parts.size != 3 || parts[1].isBlank()) {
+        // 4th field is T6.6's meta — a 3-field line from an older build
+        // still parses (meta = "").
+        val parts = data[activityLineKey(it)]?.split('\t', limit = 4) ?: return@mapNotNull null
+        if (parts.size < 3 || parts[1].isBlank()) {
             null
         } else {
-            ActivityRow(parts[0].take(40), parts[1].take(120), parts[2].take(120))
+            ActivityRow(
+                parts[0].take(40),
+                parts[1].take(120),
+                parts[2].take(120),
+                parts.getOrElse(3) { "" }.take(160),
+            )
         }
     }
 
@@ -175,10 +188,14 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
             val color = ContextCompat.getColor(context, status?.color ?: R.color.agent_activity_waiting)
             append(tinted(row.status, color, bold = true))
             append(" ").append(row.title)
-            // Promoted cards drop text color, so the separator has to do the work of the dimming.
-            if (trailing.isNotBlank()) {
+            // Promoted cards drop text color, so the separator has to do the
+            // work of the dimming — project and T6.6's meta share the tail.
+            val tail = listOf(trailing, row.meta)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            if (tail.isNotBlank()) {
                 val start = length
-                append(" · ").append(trailing)
+                append(" · ").append(tail)
                 setSpan(
                     ForegroundColorSpan(ContextCompat.getColor(context, R.color.agent_activity_waiting)),
                     start,
